@@ -11,10 +11,43 @@ bl_info = {
     "category": "Material",
 }
 
+import importlib
+
+if "bpy" in locals():
+    for _mod in (
+        "constants",
+        "translations",
+        "geometry_pocket",
+        "geometry_sidewall",
+        "geometry_ribbon",
+        "geometry_fillet",
+        "geometry_chamfer",
+        "shaders",
+        "presets",
+        "properties",
+        "operators",
+        "ui",
+    ):
+        if _mod in locals():
+            importlib.reload(locals()[_mod])
+
 import bpy
 from bpy.props import PointerProperty
 
-from . import operators, properties, translations, ui
+from . import (
+    constants,
+    geometry_chamfer,
+    geometry_fillet,
+    geometry_pocket,
+    geometry_ribbon,
+    geometry_sidewall,
+    operators,
+    presets,
+    properties,
+    shaders,
+    translations,
+    ui,
+)
 
 
 ALL_CLASSES = (
