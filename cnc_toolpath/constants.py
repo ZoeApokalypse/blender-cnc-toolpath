@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Shared constants and identifiers for the CNC Toolpath addon (v2.0)."""
+"""Shared constants and identifiers for the CNC Toolpath addon (v2.2)."""
 
-ADDON_VERSION = "2.1.0"
-PANEL_CATEGORY = "CNC 刀路"
-PANEL_LABEL = "CNC 刀路"
+ADDON_VERSION = "2.2.0"
+PANEL_CATEGORY = "CNC Toolpath"
+PANEL_LABEL = "CNC Toolpath"
 
-# Material name suffixes
+# Material name suffixes (kept stable for backwards compatibility with existing scenes)
 POCKET_MAT_SUFFIX = "_刀路"
 SIDEWALL_MAT_SUFFIX = "_竖纹"
+FILLET_MAT_SUFFIX = "_圆角"
+CHAMFER_MAT_SUFFIX = "_倒角"
 
 # Custom properties stored on derived materials
-PROP_MAT_KIND = "cnc_toolpath_kind"          # "POCKET" or "SIDEWALL"
+PROP_MAT_KIND = "cnc_toolpath_kind"          # "POCKET", "SIDEWALL", "FILLET", or "CHAMFER"
 PROP_BASE_MAT = "cnc_toolpath_base_mat"      # Original base material name
 PROP_OWNER_OBJ = "cnc_toolpath_owner_obj"    # Owning object name (for multi-object base mat sharing)
 
@@ -18,13 +20,18 @@ PROP_OWNER_OBJ = "cnc_toolpath_owner_obj"    # Owning object name (for multi-obj
 UV_POCKET_DF = "CNC_Pocket_DF_UV"
 UV_POCKET_LOCAL = "CNC_Pocket_LocalXY"
 UV_SIDEWALL = "CNC_Sidewall_UV"
+UV_FILLET = "CNC_Fillet_UV"
+UV_CHAMFER = "CNC_Chamfer_UV"
 
 # Shared shader node group names
 NG_POCKET_NAME = "CNC 凹腔刀路法线"
 NG_SIDEWALL_NAME = "CNC 侧壁竖纹法线"
+NG_FILLET_NAME = "CNC 圆角刀路法线"
+NG_CHAMFER_NAME = "CNC 倒角刀路法线"
 
-# Node names inside derived materials (tagged with custom property so lookup never breaks)
+# Node roles inside derived materials (tagged with custom property so lookup never breaks)
 NODE_TAG_PROP = "cnc_toolpath_node_role"
+
 ROLE_POCKET_GROUP = "POCKET_GROUP"
 ROLE_POCKET_DF_IMG = "POCKET_DF_IMAGE"
 ROLE_POCKET_DF_IMG_AUX = "POCKET_DF_IMAGE_AUX"
@@ -44,6 +51,20 @@ ROLE_SIDEWALL_ROUGH_BASE = "SIDEWALL_ROUGH_BASE"
 ROLE_SIDEWALL_ROUGH_ADD = "SIDEWALL_ROUGH_ADD"
 ROLE_SIDEWALL_ANISO_MAX = "SIDEWALL_ANISO_MAX"
 
+ROLE_FILLET_GROUP = "FILLET_GROUP"
+ROLE_FILLET_UV = "FILLET_UV"
+ROLE_FILLET_TANGENT = "FILLET_TANGENT"
+ROLE_FILLET_ROUGH_BASE = "FILLET_ROUGH_BASE"
+ROLE_FILLET_ROUGH_ADD = "FILLET_ROUGH_ADD"
+ROLE_FILLET_ANISO_MAX = "FILLET_ANISO_MAX"
+
+ROLE_CHAMFER_GROUP = "CHAMFER_GROUP"
+ROLE_CHAMFER_UV = "CHAMFER_UV"
+ROLE_CHAMFER_TANGENT = "CHAMFER_TANGENT"
+ROLE_CHAMFER_ROUGH_BASE = "CHAMFER_ROUGH_BASE"
+ROLE_CHAMFER_ROUGH_ADD = "CHAMFER_ROUGH_ADD"
+ROLE_CHAMFER_ANISO_MAX = "CHAMFER_ANISO_MAX"
+
 # Pocket modes (5 real-world CNC floor/face milling strategies)
 POCKET_MODE_CONTOUR = "CONTOUR"
 POCKET_MODE_PARALLEL = "PARALLEL"
@@ -57,6 +78,24 @@ POCKET_MODE_INDEX = {
     POCKET_MODE_SPIRAL: 2.0,
     POCKET_MODE_FACE_MILL: 3.0,
     POCKET_MODE_TROCHOIDAL: 4.0,
+}
+
+# Fillet modes (2 real-world CNC fillet machining strategies)
+FILLET_MODE_BALL_NOSE = "BALL_NOSE"
+FILLET_MODE_FORM_CUTTER = "FORM_CUTTER"
+
+FILLET_MODE_INDEX = {
+    FILLET_MODE_BALL_NOSE: 0.0,
+    FILLET_MODE_FORM_CUTTER: 1.0,
+}
+
+# Chamfer modes (2 real-world CNC chamfer machining strategies)
+CHAMFER_MODE_SINGLE = "SINGLE_PASS"
+CHAMFER_MODE_MULTI = "MULTI_PASS"
+
+CHAMFER_MODE_INDEX = {
+    CHAMFER_MODE_SINGLE: 0.0,
+    CHAMFER_MODE_MULTI: 1.0,
 }
 
 # Sidewall axes
@@ -98,6 +137,26 @@ DEFAULT_SIDEWALL_REFLECT_BOOST = 0.55
 DEFAULT_STEPDOWN_MM = 2.50
 DEFAULT_STEPDOWN_STRENGTH = 0.25
 DEFAULT_FLUTE_HELIX_DEG = 0.0
+
+# Default per-object fillet parameters (ball-nose scallop / form cutter)
+DEFAULT_FILLET_MODE = FILLET_MODE_BALL_NOSE
+DEFAULT_FILLET_STEPOVER_MM = 0.28
+DEFAULT_FILLET_SCALLOP_UM = 14.0
+DEFAULT_FILLET_BLUNTNESS = 2.00
+DEFAULT_FILLET_FEED_STRENGTH = 0.30
+DEFAULT_FILLET_FEED_PITCH_MM = 0.16
+DEFAULT_FILLET_NORMAL_STRENGTH = 1.15
+DEFAULT_FILLET_ANISOTROPY = 0.62
+
+# Default per-object chamfer parameters (45-deg chamfer mill / countersink)
+DEFAULT_CHAMFER_MODE = CHAMFER_MODE_SINGLE
+DEFAULT_CHAMFER_STEPOVER_MM = 0.35
+DEFAULT_CHAMFER_FLUTE_SPACING_MM = 0.14
+DEFAULT_CHAMFER_FLUTE_HEIGHT_UM = 2.40
+DEFAULT_CHAMFER_HELIX_DEG = 26.0
+DEFAULT_CHAMFER_EDGE_GROOVE = 0.35
+DEFAULT_CHAMFER_NORMAL_STRENGTH = 1.20
+DEFAULT_CHAMFER_ANISOTROPY = 0.68
 
 # Maximum total atlas dimension (keeps VRAM & bake time fast even with many groups)
 MAX_ATLAS_DIM = 4096

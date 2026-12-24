@@ -7,12 +7,28 @@ from collections import deque
 import bpy
 
 from .constants import (
+    CHAMFER_MAT_SUFFIX,
+    CHAMFER_MODE_INDEX,
+    DEFAULT_CHAMFER_ANISOTROPY,
+    DEFAULT_CHAMFER_EDGE_GROOVE,
+    DEFAULT_CHAMFER_FLUTE_HEIGHT_UM,
+    DEFAULT_CHAMFER_FLUTE_SPACING_MM,
+    DEFAULT_CHAMFER_HELIX_DEG,
+    DEFAULT_CHAMFER_NORMAL_STRENGTH,
+    DEFAULT_CHAMFER_STEPOVER_MM,
     DEFAULT_CUTTER_BLUNTNESS,
     DEFAULT_CUTTER_DIAMETER_MM,
     DEFAULT_FACET_DEFLECTION_DEG,
     DEFAULT_FEED_ARC_STRENGTH,
     DEFAULT_FEED_PER_TOOTH_MM,
     DEFAULT_FEED_PITCH_MM,
+    DEFAULT_FILLET_ANISOTROPY,
+    DEFAULT_FILLET_BLUNTNESS,
+    DEFAULT_FILLET_FEED_PITCH_MM,
+    DEFAULT_FILLET_FEED_STRENGTH,
+    DEFAULT_FILLET_NORMAL_STRENGTH,
+    DEFAULT_FILLET_SCALLOP_UM,
+    DEFAULT_FILLET_STEPOVER_MM,
     DEFAULT_FINE_FLUTE_HEIGHT_UM,
     DEFAULT_FINE_FLUTE_SPACING_MM,
     DEFAULT_FLUTE_HELIX_DEG,
@@ -28,6 +44,10 @@ from .constants import (
     DEFAULT_STEPDOWN_STRENGTH,
     DEFAULT_STEPOVER_MM,
     DEFAULT_TRAILING_CROSSHATCH,
+    FILLET_MAT_SUFFIX,
+    FILLET_MODE_INDEX,
+    NG_CHAMFER_NAME,
+    NG_FILLET_NAME,
     NG_POCKET_NAME,
     NG_SIDEWALL_NAME,
     NODE_TAG_PROP,
@@ -36,6 +56,18 @@ from .constants import (
     PROP_BASE_MAT,
     PROP_MAT_KIND,
     PROP_OWNER_OBJ,
+    ROLE_CHAMFER_ANISO_MAX,
+    ROLE_CHAMFER_GROUP,
+    ROLE_CHAMFER_ROUGH_ADD,
+    ROLE_CHAMFER_ROUGH_BASE,
+    ROLE_CHAMFER_TANGENT,
+    ROLE_CHAMFER_UV,
+    ROLE_FILLET_ANISO_MAX,
+    ROLE_FILLET_GROUP,
+    ROLE_FILLET_ROUGH_ADD,
+    ROLE_FILLET_ROUGH_BASE,
+    ROLE_FILLET_TANGENT,
+    ROLE_FILLET_UV,
     ROLE_POCKET_ANISO_MAX,
     ROLE_POCKET_DF_IMG,
     ROLE_POCKET_DF_IMG_AUX,
@@ -54,10 +86,14 @@ from .constants import (
     ROLE_SIDEWALL_TANGENT,
     ROLE_SIDEWALL_UV,
     SIDEWALL_MAT_SUFFIX,
+    UV_CHAMFER,
+    UV_FILLET,
     UV_POCKET_DF,
     UV_POCKET_LOCAL,
     UV_SIDEWALL,
 )
+from .geometry_chamfer import is_chamfer_material
+from .geometry_fillet import is_fillet_material
 from .geometry_pocket import is_pocket_material
 from .geometry_sidewall import is_sidewall_material
 
@@ -1473,6 +1509,490 @@ def ensure_sidewall_node_group(force_rebuild=False):
 
 
 # ---------------------------------------------------------------------------
+# Node Group 3: CNC 圆角刀路法线 (v2.2 — Ball-Nose Scallop & Form Cutter)
+# ---------------------------------------------------------------------------
+
+def ensure_fillet_node_group(force_rebuild=False):
+    """Create or update the shared `CNC 圆角刀路法线` shader node group."""
+    ng = bpy.data.node_groups.get(NG_FILLET_NAME)
+    if ng is not None and not force_rebuild:
+        in_names = {
+            item.name
+            for item in ng.interface.items_tree
+            if item.item_type == "SOCKET" and item.in_out == "INPUT"
+        }
+        if "圆角步距 (毫米)" in in_names and "球刀峰高 (微米)" in in_names and "圆角切线" in in_names:
+            return ng
+
+    if ng is None:
+        ng = bpy.data.node_groups.new(NG_FILLET_NAME, "ShaderNodeTree")
+    else:
+        _clear_node_group(ng)
+
+    _add_socket(ng, "基础法线", "INPUT", "NodeSocketVector", hide_value=True)
+    _add_socket(ng, "专用坐标", "INPUT", "NodeSocketVector", default=(0.0, 0.0, 0.0))
+    _add_socket(ng, "圆角切线", "INPUT", "NodeSocketVector", hide_value=True)
+    _add_socket(ng, "圆角模式", "INPUT", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=1.0)
+    _add_socket(ng, "方向交换", "INPUT", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=1.0)
+    _add_socket(ng, "圆角步距 (毫米)", "INPUT", "NodeSocketFloat", default=DEFAULT_FILLET_STEPOVER_MM, min_val=0.02, max_val=20.0)
+    _add_socket(ng, "球刀峰高 (微米)", "INPUT", "NodeSocketFloat", default=DEFAULT_FILLET_SCALLOP_UM, min_val=0.0, max_val=500.0)
+    _add_socket(ng, "截面圆钝度", "INPUT", "NodeSocketFloat", default=DEFAULT_FILLET_BLUNTNESS, min_val=0.2, max_val=8.0)
+    _add_socket(ng, "进给微纹强度", "INPUT", "NodeSocketFloat", default=DEFAULT_FILLET_FEED_STRENGTH, min_val=0.0, max_val=1.0)
+    _add_socket(ng, "进给/转速比 (毫米/齿)", "INPUT", "NodeSocketFloat", default=DEFAULT_FILLET_FEED_PITCH_MM, min_val=0.02, max_val=5.0)
+    _add_socket(ng, "法线强度", "INPUT", "NodeSocketFloat", default=DEFAULT_FILLET_NORMAL_STRENGTH, min_val=0.0, max_val=10.0)
+    _add_socket(ng, "各向异性", "INPUT", "NodeSocketFloat", default=DEFAULT_FILLET_ANISOTROPY, min_val=0.0, max_val=0.95)
+
+    _add_socket(ng, "法线", "OUTPUT", "NodeSocketVector")
+    _add_socket(ng, "切向", "OUTPUT", "NodeSocketVector")
+    _add_socket(ng, "粗糙度偏移", "OUTPUT", "NodeSocketFloat")
+    _add_socket(ng, "各向异性", "OUTPUT", "NodeSocketFloat")
+
+    nodes = ng.nodes
+    links = ng.links
+
+    g_in = nodes.new("NodeGroupInput")
+    g_in.location = (-1900, 0)
+    g_out = nodes.new("NodeGroupOutput")
+    g_out.location = (1800, 0)
+
+    sep_uv = nodes.new("ShaderNodeSeparateXYZ")
+    sep_uv.location = (-1620, 260)
+    links.new(g_in.outputs["专用坐标"], sep_uv.inputs["Vector"])
+
+    # Optional live UV swap: Flowline (along fillet U, step across V) vs Cross-raster (step along U, sweep across V)
+    is_swap = _new_math(nodes, "GREATER_THAN", (-1620, 520), val1=0.5)
+    links.new(g_in.outputs["方向交换"], is_swap.inputs[0])
+    is_form = _new_math(nodes, "GREATER_THAN", (-1620, 680), val1=0.5)
+    links.new(g_in.outputs["圆角模式"], is_form.inputs[0])
+
+    u_eff = _link_mix_float(nodes, links, is_swap.outputs[0], sep_uv.outputs["X"], sep_uv.outputs["Y"], (-1360, 320))
+    v_eff = _link_mix_float(nodes, links, is_swap.outputs[0], sep_uv.outputs["Y"], sep_uv.outputs["X"], (-1360, 140))
+
+    safe_step = _new_math(nodes, "MAXIMUM", (-1360, -140), val1=0.02)
+    links.new(g_in.outputs["圆角步距 (毫米)"], safe_step.inputs[0])
+    blunt_safe = _new_math(nodes, "MAXIMUM", (-1360, -300), val1=0.2)
+    links.new(g_in.outputs["截面圆钝度"], blunt_safe.inputs[0])
+    fz_safe = _new_math(nodes, "MAXIMUM", (-1360, -480), val1=0.02)
+    links.new(g_in.outputs["进给/转速比 (毫米/齿)"], fz_safe.inputs[0])
+
+    # ---- Mode 0: Ball-Nose Endmill Scallop Passes (球刀等高 / 流线) ----
+    pass_coord = _new_math(nodes, "DIVIDE", (-1080, 160))
+    links.new(v_eff, pass_coord.inputs[0])
+    links.new(safe_step.outputs[0], pass_coord.inputs[1])
+
+    pass_id = _new_math(nodes, "FLOOR", (-900, 20))
+    links.new(pass_coord.outputs[0], pass_id.inputs[0])
+
+    h_scallop, t_pass, p_pass = _scallop_profile(nodes, links, pass_coord.outputs[0], blunt_safe.outputs[0], -900, 220)
+
+    # Per-pass depth & gloss micro-variation (climb/conventional alternating sheen)
+    wn_pass = nodes.new("ShaderNodeTexWhiteNoise")
+    wn_pass.noise_dimensions = "1D"
+    wn_pass.location = (-700, 0)
+    links.new(pass_id.outputs[0], wn_pass.inputs["W"])
+    pass_signed = _new_math(nodes, "SUBTRACT", (-520, 0), val1=0.5)
+    links.new(wn_pass.outputs["Value"], pass_signed.inputs[0])
+
+    pass_var = _new_math(nodes, "MULTIPLY", (-340, 0), val1=0.28)
+    links.new(pass_signed.outputs[0], pass_var.inputs[0])
+    pass_mult = _new_math(nodes, "ADD", (-180, 0), val1=1.0)
+    links.new(pass_var.outputs[0], pass_mult.inputs[0])
+    h_sc_mod = _new_math(nodes, "MULTIPLY", (20, 180))
+    links.new(h_scallop, h_sc_mod.inputs[0])
+    links.new(pass_mult.outputs[0], h_sc_mod.inputs[1])
+
+    # Along-pass ball-nose flute feed micro-arcs (subtle curved cycloidal micro-ridges along U inside each lane)
+    p_c = _new_math(nodes, "SUBTRACT", (-700, -340), val1=0.5)
+    links.new(p_pass, p_c.inputs[0])
+    s_loc = _new_math(nodes, "MULTIPLY", (-540, -340))
+    links.new(p_c.outputs[0], s_loc.inputs[0])
+    links.new(safe_step.outputs[0], s_loc.inputs[1])
+    r_bn0 = _new_math(nodes, "MULTIPLY", (-700, -500), val1=0.95)
+    links.new(safe_step.outputs[0], r_bn0.inputs[0])
+    r_bn = _new_math(nodes, "MAXIMUM", (-540, -500), val1=0.01)
+    links.new(r_bn0.outputs[0], r_bn.inputs[0])
+    q_raw = _new_math(nodes, "DIVIDE", (-380, -400))
+    links.new(s_loc.outputs[0], q_raw.inputs[0])
+    links.new(r_bn.outputs[0], q_raw.inputs[1])
+    q_hi = _new_math(nodes, "MINIMUM", (-240, -400), val1=0.92)
+    links.new(q_raw.outputs[0], q_hi.inputs[0])
+    q_cl = _new_math(nodes, "MAXIMUM", (-100, -400), val1=-0.92)
+    links.new(q_hi.outputs[0], q_cl.inputs[0])
+
+    q_sq = _new_math(nodes, "MULTIPLY", (60, -360))
+    links.new(q_cl.outputs[0], q_sq.inputs[0])
+    links.new(q_cl.outputs[0], q_sq.inputs[1])
+    omq = _new_math(nodes, "SUBTRACT", (200, -360), val0=1.0)
+    links.new(q_sq.outputs[0], omq.inputs[1])
+    omq_s = _new_math(nodes, "MAXIMUM", (340, -360), val1=0.02)
+    links.new(omq.outputs[0], omq_s.inputs[0])
+    sq_1 = _new_math(nodes, "SQRT", (460, -360))
+    links.new(omq_s.outputs[0], sq_1.inputs[0])
+    arc_c = _new_math(nodes, "MULTIPLY", (600, -360))
+    links.new(r_bn.outputs[0], arc_c.inputs[0])
+    links.new(sq_1.outputs[0], arc_c.inputs[1])
+
+    q_ang = _new_math(nodes, "ARCSINE", (60, -520))
+    links.new(q_cl.outputs[0], q_ang.inputs[0])
+    sk_k = _new_math(nodes, "MULTIPLY", (200, -560), val1=2.2 / (2.0 * math.pi))
+    links.new(fz_safe.outputs[0], sk_k.inputs[0])
+    arc_sk = _new_math(nodes, "MULTIPLY", (360, -520))
+    links.new(sk_k.outputs[0], arc_sk.inputs[0])
+    links.new(q_ang.outputs[0], arc_sk.inputs[1])
+
+    d_arc = _new_math(nodes, "ADD", (740, -420))
+    links.new(arc_c.outputs[0], d_arc.inputs[0])
+    links.new(arc_sk.outputs[0], d_arc.inputs[1])
+    u_cyc = _new_math(nodes, "SUBTRACT", (880, -420))
+    links.new(u_eff, u_cyc.inputs[0])
+    links.new(d_arc.outputs[0], u_cyc.inputs[1])
+    ph_bn_feed = _new_math(nodes, "DIVIDE", (1020, -420))
+    links.new(u_cyc.outputs[0], ph_bn_feed.inputs[0])
+    links.new(fz_safe.outputs[0], ph_bn_feed.inputs[1])
+
+    exp_16 = _new_math(nodes, "ADD", (1020, -240), val0=1.65, val1=0.0)
+    h_bn_fp, _, _ = _scallop_profile(nodes, links, ph_bn_feed.outputs[0], exp_16.outputs[0], 1160, -420)
+    h_bn_fc = _new_math(nodes, "SUBTRACT", (1840, -420), val1=0.5)
+    links.new(h_bn_fp, h_bn_fc.inputs[0])
+
+    mr_edge = _new_smoothstep(nodes, (20, -140), 0.84, 0.99, 0.0, 1.0)
+    links.new(t_pass, mr_edge.inputs["Value"])
+    taper_bn = _new_math(nodes, "SUBTRACT", (240, -140), val0=1.0)
+    links.new(mr_edge.outputs["Result"], taper_bn.inputs[1])
+
+    bn_f_amp0 = _new_math(nodes, "MULTIPLY", (420, -140), val1=0.22)
+    links.new(g_in.outputs["进给微纹强度"], bn_f_amp0.inputs[0])
+    bn_f_amp = _new_math(nodes, "MULTIPLY", (580, -140))
+    links.new(bn_f_amp0.outputs[0], bn_f_amp.inputs[0])
+    links.new(taper_bn.outputs[0], bn_f_amp.inputs[1])
+
+    h_bn_feed = _new_math(nodes, "MULTIPLY", (760, -140))
+    links.new(h_bn_fc.outputs[0], h_bn_feed.inputs[0])
+    links.new(bn_f_amp.outputs[0], h_bn_feed.inputs[1])
+
+    h_mode0 = _new_math(nodes, "ADD", (940, 160))
+    links.new(h_sc_mod.outputs[0], h_mode0.inputs[0])
+    links.new(h_bn_feed.outputs[0], h_mode0.inputs[1])
+
+    # ---- Mode 1: Corner-Rounding Form Cutter (成型圆角刀) ----
+    # Transverse rotating-flute micro-chatter + fine continuous longitudinal polish streaks
+    v_skew = _new_math(nodes, "MULTIPLY", (-900, -820), val1=0.20)
+    links.new(v_eff, v_skew.inputs[0])
+    u_form_fl = _new_math(nodes, "ADD", (-720, -820))
+    links.new(u_eff, u_form_fl.inputs[0])
+    links.new(v_skew.outputs[0], u_form_fl.inputs[1])
+    ph_form = _new_math(nodes, "DIVIDE", (-540, -820))
+    links.new(u_form_fl.outputs[0], ph_form.inputs[0])
+    links.new(fz_safe.outputs[0], ph_form.inputs[1])
+
+    h_form_fl, _, _ = _scallop_profile(nodes, links, ph_form.outputs[0], exp_16.outputs[0], -360, -820)
+    h_form_flc = _new_math(nodes, "SUBTRACT", (320, -820), val1=0.5)
+    links.new(h_form_fl, h_form_flc.inputs[0])
+
+    # Longitudinal fine form-edge micro-grooves along V
+    comb_fg = nodes.new("ShaderNodeCombineXYZ")
+    comb_fg.location = (-720, -1040)
+    u_fg = _new_math(nodes, "MULTIPLY", (-900, -1000), val1=0.06)
+    links.new(u_eff, u_fg.inputs[0])
+    v_fg = _new_math(nodes, "MULTIPLY", (-900, -1120), val1=16.0)
+    links.new(v_eff, v_fg.inputs[0])
+    links.new(u_fg.outputs[0], comb_fg.inputs["X"])
+    links.new(v_fg.outputs[0], comb_fg.inputs["Y"])
+
+    noise_fg = nodes.new("ShaderNodeTexNoise")
+    noise_fg.noise_dimensions = "2D"
+    noise_fg.inputs["Scale"].default_value = 1.6
+    noise_fg.inputs["Detail"].default_value = 4.0
+    noise_fg.inputs["Roughness"].default_value = 0.6
+    noise_fg.location = (-500, -1040)
+    links.new(comb_fg.outputs["Vector"], noise_fg.inputs["Vector"])
+    fg_signed = _new_math(nodes, "SUBTRACT", (-300, -1040), val1=0.5)
+    links.new(noise_fg.outputs["Fac"], fg_signed.inputs[0])
+
+    form_fl_w = _new_math(nodes, "ADD", (320, -960), val1=0.35)
+    links.new(g_in.outputs["进给微纹强度"], form_fl_w.inputs[0])
+    form_fl_amp = _new_math(nodes, "MULTIPLY", (500, -880), val1=0.55)
+    links.new(form_fl_w.outputs[0], form_fl_amp.inputs[0])
+    h_form1 = _new_math(nodes, "MULTIPLY", (680, -840))
+    links.new(h_form_flc.outputs[0], h_form1.inputs[0])
+    links.new(form_fl_amp.outputs[0], h_form1.inputs[1])
+    h_form2 = _new_math(nodes, "MULTIPLY", (500, -1040), val1=0.28)
+    links.new(fg_signed.outputs[0], h_form2.inputs[0])
+    h_mode1 = _new_math(nodes, "ADD", (860, -900))
+    links.new(h_form1.outputs[0], h_mode1.inputs[0])
+    links.new(h_form2.outputs[0], h_mode1.inputs[1])
+
+    h_total = _link_mix_float(nodes, links, is_form.outputs[0], h_mode0.outputs[0], h_mode1.outputs[0], (1140, 140))
+
+    # ---- Physical Bump ----
+    str_cl = _new_math(nodes, "ADD", (1140, 420), use_clamp=True, val1=0.0)
+    links.new(g_in.outputs["法线强度"], str_cl.inputs[0])
+    str_ov = _new_math(nodes, "MAXIMUM", (1140, 560), val1=1.0)
+    links.new(g_in.outputs["法线强度"], str_ov.inputs[0])
+    dist_base = _new_math(nodes, "MULTIPLY", (1140, 700), val1=4.5e-7)
+    links.new(g_in.outputs["球刀峰高 (微米)"], dist_base.inputs[0])
+    dist_m = _new_math(nodes, "MULTIPLY", (1340, 620))
+    links.new(dist_base.outputs[0], dist_m.inputs[0])
+    links.new(str_ov.outputs[0], dist_m.inputs[1])
+
+    bump = nodes.new("ShaderNodeBump")
+    bump.location = (1540, 420)
+    if "Filter Width" in bump.inputs:
+        bump.inputs["Filter Width"].default_value = 0.05
+    links.new(str_cl.outputs[0], bump.inputs["Strength"])
+    links.new(dist_m.outputs[0], bump.inputs["Distance"])
+    links.new(h_total, bump.inputs["Height"])
+    links.new(g_in.outputs["基础法线"], bump.inputs["Normal"])
+
+    # ---- 3D Flowline Anisotropic Tangent (swaps cleanly to N x T when 方向交换 is enabled!) ----
+    t_cross = _new_vec_math(nodes, "CROSS_PRODUCT", (940, 880))
+    links.new(g_in.outputs["基础法线"], t_cross.inputs[0])
+    links.new(g_in.outputs["圆角切线"], t_cross.inputs[1])
+    t_cross_n = _new_vec_math(nodes, "NORMALIZE", (1140, 880))
+    links.new(t_cross.outputs["Vector"], t_cross_n.inputs[0])
+    t_mix = _new_mix(nodes, "VECTOR", (1340, 880))
+    ft, at, bt, t_res = _mix_sockets(t_mix)
+    links.new(is_swap.outputs[0], ft)
+    links.new(g_in.outputs["圆角切线"], at)
+    links.new(t_cross_n.outputs["Vector"], bt)
+    t_out = _new_vec_math(nodes, "NORMALIZE", (1540, 880))
+    links.new(t_res, t_out.inputs[0])
+
+    # ---- Roughness Offset & Anisotropy ----
+    r_pass = _new_math(nodes, "MULTIPLY", (1140, -140), val1=0.055)
+    links.new(pass_signed.outputs[0], r_pass.inputs[0])
+    r_form = _new_math(nodes, "MULTIPLY", (1140, -280), val1=0.04)
+    links.new(fg_signed.outputs[0], r_form.inputs[0])
+    r_off = _link_mix_float(nodes, links, is_form.outputs[0], r_pass.outputs[0], r_form.outputs[0], (1380, -180))
+
+    aniso_out = _new_math(nodes, "MINIMUM", (1480, -380), use_clamp=True, val1=0.95)
+    links.new(g_in.outputs["各向异性"], aniso_out.inputs[0])
+
+    links.new(bump.outputs["Normal"], g_out.inputs["法线"])
+    links.new(t_out.outputs["Vector"], g_out.inputs["切向"])
+    links.new(r_off, g_out.inputs["粗糙度偏移"])
+    links.new(aniso_out.outputs[0], g_out.inputs["各向异性"])
+
+    return ng
+
+
+# ---------------------------------------------------------------------------
+# Node Group 4: CNC 倒角刀路法线 (v2.2 — Chamfer Mill Helical Flute & Multi-Pass)
+# ---------------------------------------------------------------------------
+
+def ensure_chamfer_node_group(force_rebuild=False):
+    """Create or update the shared `CNC 倒角刀路法线` shader node group."""
+    ng = bpy.data.node_groups.get(NG_CHAMFER_NAME)
+    if ng is not None and not force_rebuild:
+        in_names = {
+            item.name
+            for item in ng.interface.items_tree
+            if item.item_type == "SOCKET" and item.in_out == "INPUT"
+        }
+        if "每齿斜纹间距 (毫米)" in in_names and "刃纹螺旋角 (度)" in in_names and "倒角切线" in in_names:
+            return ng
+
+    if ng is None:
+        ng = bpy.data.node_groups.new(NG_CHAMFER_NAME, "ShaderNodeTree")
+    else:
+        _clear_node_group(ng)
+
+    _add_socket(ng, "基础法线", "INPUT", "NodeSocketVector", hide_value=True)
+    _add_socket(ng, "专用坐标", "INPUT", "NodeSocketVector", default=(0.0, 0.0, 0.0))
+    _add_socket(ng, "倒角切线", "INPUT", "NodeSocketVector", hide_value=True)
+    _add_socket(ng, "倒角模式", "INPUT", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=1.0)
+    _add_socket(ng, "斜纹翻转", "INPUT", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=1.0)
+    _add_socket(ng, "倒角步距 (毫米)", "INPUT", "NodeSocketFloat", default=DEFAULT_CHAMFER_STEPOVER_MM, min_val=0.05, max_val=20.0)
+    _add_socket(ng, "每齿斜纹间距 (毫米)", "INPUT", "NodeSocketFloat", default=DEFAULT_CHAMFER_FLUTE_SPACING_MM, min_val=0.01, max_val=10.0)
+    _add_socket(ng, "斜纹峰高 (微米)", "INPUT", "NodeSocketFloat", default=DEFAULT_CHAMFER_FLUTE_HEIGHT_UM, min_val=0.0, max_val=200.0)
+    _add_socket(ng, "刃纹螺旋角 (度)", "INPUT", "NodeSocketFloat", default=DEFAULT_CHAMFER_HELIX_DEG, min_val=-65.0, max_val=65.0)
+    _add_socket(ng, "纵向刃纹强度", "INPUT", "NodeSocketFloat", default=DEFAULT_CHAMFER_EDGE_GROOVE, min_val=0.0, max_val=1.0)
+    _add_socket(ng, "法线强度", "INPUT", "NodeSocketFloat", default=DEFAULT_CHAMFER_NORMAL_STRENGTH, min_val=0.0, max_val=10.0)
+    _add_socket(ng, "各向异性", "INPUT", "NodeSocketFloat", default=DEFAULT_CHAMFER_ANISOTROPY, min_val=0.0, max_val=0.95)
+
+    _add_socket(ng, "法线", "OUTPUT", "NodeSocketVector")
+    _add_socket(ng, "切向", "OUTPUT", "NodeSocketVector")
+    _add_socket(ng, "粗糙度偏移", "OUTPUT", "NodeSocketFloat")
+    _add_socket(ng, "各向异性", "OUTPUT", "NodeSocketFloat")
+
+    nodes = ng.nodes
+    links = ng.links
+
+    g_in = nodes.new("NodeGroupInput")
+    g_in.location = (-1800, 0)
+    g_out = nodes.new("NodeGroupOutput")
+    g_out.location = (1700, 0)
+
+    sep_uv = nodes.new("ShaderNodeSeparateXYZ")
+    sep_uv.location = (-1520, 220)
+    links.new(g_in.outputs["专用坐标"], sep_uv.inputs["Vector"])
+
+    is_multi = _new_math(nodes, "GREATER_THAN", (-1520, 560), val1=0.5)
+    links.new(g_in.outputs["倒角模式"], is_multi.inputs[0])
+    is_flip = _new_math(nodes, "GREATER_THAN", (-1520, 420), val1=0.5)
+    links.new(g_in.outputs["斜纹翻转"], is_flip.inputs[0])
+
+    # Flip sign: +1.0 or -1.0
+    flip_2 = _new_math(nodes, "MULTIPLY", (-1340, 420), val1=2.0)
+    links.new(is_flip.outputs[0], flip_2.inputs[0])
+    flip_sign = _new_math(nodes, "SUBTRACT", (-1180, 420), val0=1.0)
+    links.new(flip_2.outputs[0], flip_sign.inputs[1])
+
+    # ---- Layer 1: Helical / Oblique Per-Tooth Flute Feed Marks across Bevel ----
+    helix_rad = _new_math(nodes, "RADIANS", (-1340, 60))
+    links.new(g_in.outputs["刃纹螺旋角 (度)"], helix_rad.inputs[0])
+    helix_tan = _new_math(nodes, "TANGENT", (-1180, 60))
+    links.new(helix_rad.outputs[0], helix_tan.inputs[0])
+    helix_tan_s = _new_math(nodes, "MULTIPLY", (-1020, 120))
+    links.new(helix_tan.outputs[0], helix_tan_s.inputs[0])
+    links.new(flip_sign.outputs[0], helix_tan_s.inputs[1])
+
+    v_shift = _new_math(nodes, "MULTIPLY", (-860, 120))
+    links.new(sep_uv.outputs["Y"], v_shift.inputs[0])
+    links.new(helix_tan_s.outputs[0], v_shift.inputs[1])
+    s_flute = _new_math(nodes, "ADD", (-700, 200))
+    links.new(sep_uv.outputs["X"], s_flute.inputs[0])
+    links.new(v_shift.outputs[0], s_flute.inputs[1])
+
+    safe_fs = _new_math(nodes, "MAXIMUM", (-860, -40), val1=0.01)
+    links.new(g_in.outputs["每齿斜纹间距 (毫米)"], safe_fs.inputs[0])
+    flute_u = _new_math(nodes, "DIVIDE", (-520, 200))
+    links.new(s_flute.outputs[0], flute_u.inputs[0])
+    links.new(safe_fs.outputs[0], flute_u.inputs[1])
+
+    flute_id = _new_math(nodes, "FLOOR", (-340, 40))
+    links.new(flute_u.outputs[0], flute_id.inputs[0])
+    wn_fl = nodes.new("ShaderNodeTexWhiteNoise")
+    wn_fl.noise_dimensions = "1D"
+    wn_fl.location = (-160, 40)
+    links.new(flute_id.outputs[0], wn_fl.inputs["W"])
+    fl_var_s = _new_math(nodes, "MULTIPLY", (20, 40), val1=0.45)
+    links.new(wn_fl.outputs["Value"], fl_var_s.inputs[0])
+    fl_var = _new_math(nodes, "ADD", (180, 40), val1=0.78)
+    links.new(fl_var_s.outputs[0], fl_var.inputs[0])
+
+    fl_exp = _new_math(nodes, "ADD", (-520, 340), val0=1.75, val1=0.0)
+    h_fl_base, _, _ = _scallop_profile(nodes, links, flute_u.outputs[0], fl_exp.outputs[0], -340, 260)
+    h_fl_mod = _new_math(nodes, "MULTIPLY", (420, 220))
+    links.new(h_fl_base, h_fl_mod.inputs[0])
+    links.new(fl_var.outputs[0], h_fl_mod.inputs[1])
+
+    # ---- Layer 2: Crisp Longitudinal Cutting-Edge Witness Grooves parallel to Bevel Rail ----
+    comb_eg = nodes.new("ShaderNodeCombineXYZ")
+    comb_eg.location = (-900, -340)
+    u_eg = _new_math(nodes, "MULTIPLY", (-1100, -280), val1=0.05)
+    links.new(sep_uv.outputs["X"], u_eg.inputs[0])
+    v_eg = _new_math(nodes, "MULTIPLY", (-1100, -420), val1=22.0)
+    links.new(sep_uv.outputs["Y"], v_eg.inputs[0])
+    links.new(u_eg.outputs[0], comb_eg.inputs["X"])
+    links.new(v_eg.outputs[0], comb_eg.inputs["Y"])
+
+    noise_eg = nodes.new("ShaderNodeTexNoise")
+    noise_eg.noise_dimensions = "2D"
+    noise_eg.inputs["Scale"].default_value = 1.8
+    noise_eg.inputs["Detail"].default_value = 5.0
+    noise_eg.inputs["Roughness"].default_value = 0.65
+    noise_eg.location = (-680, -340)
+    links.new(comb_eg.outputs["Vector"], noise_eg.inputs["Vector"])
+    eg_signed = _new_math(nodes, "SUBTRACT", (-480, -340), val1=0.5)
+    links.new(noise_eg.outputs["Fac"], eg_signed.inputs[0])
+
+    # Add subtle crisp linear rail groove harmonics along V
+    v_gr_ph = _new_math(nodes, "MULTIPLY", (-680, -540), val1=9.0)
+    links.new(sep_uv.outputs["Y"], v_gr_ph.inputs[0])
+    v_gr_sin = _new_math(nodes, "SINE", (-480, -540))
+    links.new(v_gr_ph.outputs[0], v_gr_sin.inputs[0])
+    v_gr_w = _new_math(nodes, "MULTIPLY", (-300, -540), val1=0.18)
+    links.new(v_gr_sin.outputs[0], v_gr_w.inputs[0])
+    eg_comb = _new_math(nodes, "ADD", (-120, -400))
+    links.new(eg_signed.outputs[0], eg_comb.inputs[0])
+    links.new(v_gr_w.outputs[0], eg_comb.inputs[1])
+
+    eg_amp = _new_math(nodes, "MULTIPLY", (100, -400), val1=0.85)
+    links.new(g_in.outputs["纵向刃纹强度"], eg_amp.inputs[0])
+    h_edge = _new_math(nodes, "MULTIPLY", (300, -400))
+    links.new(eg_comb.outputs[0], h_edge.inputs[0])
+    links.new(eg_amp.outputs[0], h_edge.inputs[1])
+
+    # ---- Layer 3: Multi-Pass Chamfer Step-Over Lanes (Mode 1: 多道分层倒角) ----
+    safe_cstep = _new_math(nodes, "MAXIMUM", (-900, -760), val1=0.05)
+    links.new(g_in.outputs["倒角步距 (毫米)"], safe_cstep.inputs[0])
+    c_pass_u = _new_math(nodes, "DIVIDE", (-700, -760))
+    links.new(sep_uv.outputs["Y"], c_pass_u.inputs[0])
+    links.new(safe_cstep.outputs[0], c_pass_u.inputs[1])
+
+    c_pass_id = _new_math(nodes, "FLOOR", (-500, -900))
+    links.new(c_pass_u.outputs[0], c_pass_id.inputs[0])
+    wn_cp = nodes.new("ShaderNodeTexWhiteNoise")
+    wn_cp.noise_dimensions = "1D"
+    wn_cp.location = (-320, -900)
+    links.new(c_pass_id.outputs[0], wn_cp.inputs["W"])
+    cp_signed = _new_math(nodes, "SUBTRACT", (-140, -900), val1=0.5)
+    links.new(wn_cp.outputs["Value"], cp_signed.inputs[0])
+
+    cp_exp = _new_math(nodes, "ADD", (-500, -700), val0=2.4, val1=0.0)
+    h_cp_base, _, _ = _scallop_profile(nodes, links, c_pass_u.outputs[0], cp_exp.outputs[0], -320, -720)
+    h_cp_w = _new_math(nodes, "MULTIPLY", (360, -720), val1=1.35)
+    links.new(h_cp_base, h_cp_w.inputs[0])
+    h_cp_masked = _new_math(nodes, "MULTIPLY", (540, -720))
+    links.new(h_cp_w.outputs[0], h_cp_masked.inputs[0])
+    links.new(is_multi.outputs[0], h_cp_masked.inputs[1])
+
+    # Combine all 3 chamfer height layers
+    h_c1 = _new_math(nodes, "ADD", (660, 140))
+    links.new(h_fl_mod.outputs[0], h_c1.inputs[0])
+    links.new(h_edge.outputs[0], h_c1.inputs[1])
+    h_c_total = _new_math(nodes, "ADD", (860, 140))
+    links.new(h_c1.outputs[0], h_c_total.inputs[0])
+    links.new(h_cp_masked.outputs[0], h_c_total.inputs[1])
+
+    # ---- Physical Bump ----
+    str_cl = _new_math(nodes, "ADD", (1020, 420), use_clamp=True, val1=0.0)
+    links.new(g_in.outputs["法线强度"], str_cl.inputs[0])
+    str_ov = _new_math(nodes, "MAXIMUM", (1020, 560), val1=1.0)
+    links.new(g_in.outputs["法线强度"], str_ov.inputs[0])
+    dist_base = _new_math(nodes, "MULTIPLY", (1020, 700), val1=1.1e-6)
+    links.new(g_in.outputs["斜纹峰高 (微米)"], dist_base.inputs[0])
+    dist_m = _new_math(nodes, "MULTIPLY", (1220, 620))
+    links.new(dist_base.outputs[0], dist_m.inputs[0])
+    links.new(str_ov.outputs[0], dist_m.inputs[1])
+
+    bump = nodes.new("ShaderNodeBump")
+    bump.location = (1420, 420)
+    if "Filter Width" in bump.inputs:
+        bump.inputs["Filter Width"].default_value = 0.05
+    links.new(str_cl.outputs[0], bump.inputs["Strength"])
+    links.new(dist_m.outputs[0], bump.inputs["Distance"])
+    links.new(h_c_total.outputs[0], bump.inputs["Height"])
+    links.new(g_in.outputs["基础法线"], bump.inputs["Normal"])
+
+    # ---- Roughness Offset (bright crisp chamfer bevel sheen + longitudinal micro-streak contrast) ----
+    r_eg = _new_math(nodes, "MULTIPLY", (860, -340), val1=0.045)
+    links.new(eg_signed.outputs[0], r_eg.inputs[0])
+    r_cp = _new_math(nodes, "MULTIPLY", (860, -520), val1=0.06)
+    links.new(cp_signed.outputs[0], r_cp.inputs[0])
+    r_cp_m = _new_math(nodes, "MULTIPLY", (1040, -520))
+    links.new(r_cp.outputs[0], r_cp_m.inputs[0])
+    links.new(is_multi.outputs[0], r_cp_m.inputs[1])
+    # Slight gloss lift (-0.04) so machined 45-deg chamfers catch clean bright edge glints like real CNC aluminum
+    r_s1 = _new_math(nodes, "ADD", (1200, -380), val1=-0.04)
+    links.new(r_eg.outputs[0], r_s1.inputs[0])
+    r_off = _new_math(nodes, "ADD", (1380, -420))
+    links.new(r_s1.outputs[0], r_off.inputs[0])
+    links.new(r_cp_m.outputs[0], r_off.inputs[1])
+
+    aniso_out = _new_math(nodes, "MINIMUM", (1380, -600), use_clamp=True, val1=0.95)
+    links.new(g_in.outputs["各向异性"], aniso_out.inputs[0])
+
+    links.new(bump.outputs["Normal"], g_out.inputs["法线"])
+    links.new(g_in.outputs["倒角切线"], g_out.inputs["切向"])
+    links.new(r_off.outputs[0], g_out.inputs["粗糙度偏移"])
+    links.new(aniso_out.outputs[0], g_out.inputs["各向异性"])
+
+    return ng
+
+
+# ---------------------------------------------------------------------------
 # Material Creation, Syncing, and Live Parameter Push (Universal BSDF Support!)
 # ---------------------------------------------------------------------------
 
@@ -1485,7 +2005,7 @@ def get_base_material(mat):
         if bm is not None:
             return bm
     name = mat.name
-    for suffix in (POCKET_MAT_SUFFIX, SIDEWALL_MAT_SUFFIX):
+    for suffix in (POCKET_MAT_SUFFIX, SIDEWALL_MAT_SUFFIX, FILLET_MAT_SUFFIX, CHAMFER_MAT_SUFFIX):
         idx = name.find(suffix)
         if idx > 0:
             candidate = bpy.data.materials.get(name[:idx])
@@ -1830,6 +2350,130 @@ def _inject_sidewall_nodes(mat, obj):
     _apply_sidewall_values_to_node(grp, obj)
 
 
+def _inject_fillet_nodes(mat, obj):
+    """Inject the `CNC 圆角刀路法线` v2.2 node network into ALL active BSDFs of mat."""
+    nt = _ensure_material_node_tree(mat)
+    nodes = nt.nodes
+    links = nt.links
+    bsdfs = _find_active_bsdfs(nt)
+    primary = bsdfs[0]
+    bx, by = primary.location.x, primary.location.y
+
+    norm_sock0 = primary.inputs.get("Normal")
+    orig_norm_from = norm_sock0.links[0].from_socket if (norm_sock0 and norm_sock0.is_linked) else None
+
+    uv_fl = nodes.new("ShaderNodeUVMap")
+    uv_fl.uv_map = UV_FILLET
+    uv_fl.label = "圆角专用坐标"
+    uv_fl.location = (bx - 840, by - 140)
+    uv_fl[NODE_TAG_PROP] = ROLE_FILLET_UV
+
+    tan_fl = nodes.new("ShaderNodeTangent")
+    tan_fl.direction_type = "UV_MAP"
+    tan_fl.uv_map = UV_FILLET
+    tan_fl.label = "圆角走刀方向切线"
+    tan_fl.location = (bx - 840, by - 360)
+    tan_fl[NODE_TAG_PROP] = ROLE_FILLET_TANGENT
+
+    if orig_norm_from is None:
+        geom = nodes.new("ShaderNodeNewGeometry")
+        geom.location = (bx - 840, by + 160)
+        base_norm_out = geom.outputs["Normal"]
+    else:
+        base_norm_out = orig_norm_from
+
+    ng = ensure_fillet_node_group()
+    grp = nodes.new("ShaderNodeGroup")
+    grp.node_tree = ng
+    grp.name = NG_FILLET_NAME
+    grp.label = NG_FILLET_NAME
+    grp.width = 250
+    grp.location = (bx - 520, by)
+    grp[NODE_TAG_PROP] = ROLE_FILLET_GROUP
+
+    links.new(base_norm_out, grp.inputs["基础法线"])
+    links.new(uv_fl.outputs["UV"], grp.inputs["专用坐标"])
+    links.new(tan_fl.outputs["Tangent"], grp.inputs["圆角切线"])
+
+    for idx, bsdf in enumerate(bsdfs):
+        _wire_bsdf_outputs(
+            nt,
+            bsdf,
+            normal_out=grp.outputs["法线"],
+            rough_off_out=grp.outputs["粗糙度偏移"],
+            aniso_out=grp.outputs["各向异性"],
+            tangent_out=grp.outputs["切向"],
+            rough_base_role=ROLE_FILLET_ROUGH_BASE,
+            rough_add_role=ROLE_FILLET_ROUGH_ADD,
+            aniso_max_role=ROLE_FILLET_ANISO_MAX,
+            y_offset=-idx * 40,
+        )
+
+    _apply_fillet_values_to_node(grp, obj)
+
+
+def _inject_chamfer_nodes(mat, obj):
+    """Inject the `CNC 倒角刀路法线` v2.2 node network into ALL active BSDFs of mat."""
+    nt = _ensure_material_node_tree(mat)
+    nodes = nt.nodes
+    links = nt.links
+    bsdfs = _find_active_bsdfs(nt)
+    primary = bsdfs[0]
+    bx, by = primary.location.x, primary.location.y
+
+    norm_sock0 = primary.inputs.get("Normal")
+    orig_norm_from = norm_sock0.links[0].from_socket if (norm_sock0 and norm_sock0.is_linked) else None
+
+    uv_ch = nodes.new("ShaderNodeUVMap")
+    uv_ch.uv_map = UV_CHAMFER
+    uv_ch.label = "倒角专用坐标"
+    uv_ch.location = (bx - 840, by - 140)
+    uv_ch[NODE_TAG_PROP] = ROLE_CHAMFER_UV
+
+    tan_ch = nodes.new("ShaderNodeTangent")
+    tan_ch.direction_type = "UV_MAP"
+    tan_ch.uv_map = UV_CHAMFER
+    tan_ch.label = "倒角走刀方向切线"
+    tan_ch.location = (bx - 840, by - 360)
+    tan_ch[NODE_TAG_PROP] = ROLE_CHAMFER_TANGENT
+
+    if orig_norm_from is None:
+        geom = nodes.new("ShaderNodeNewGeometry")
+        geom.location = (bx - 840, by + 160)
+        base_norm_out = geom.outputs["Normal"]
+    else:
+        base_norm_out = orig_norm_from
+
+    ng = ensure_chamfer_node_group()
+    grp = nodes.new("ShaderNodeGroup")
+    grp.node_tree = ng
+    grp.name = NG_CHAMFER_NAME
+    grp.label = NG_CHAMFER_NAME
+    grp.width = 250
+    grp.location = (bx - 520, by)
+    grp[NODE_TAG_PROP] = ROLE_CHAMFER_GROUP
+
+    links.new(base_norm_out, grp.inputs["基础法线"])
+    links.new(uv_ch.outputs["UV"], grp.inputs["专用坐标"])
+    links.new(tan_ch.outputs["Tangent"], grp.inputs["倒角切线"])
+
+    for idx, bsdf in enumerate(bsdfs):
+        _wire_bsdf_outputs(
+            nt,
+            bsdf,
+            normal_out=grp.outputs["法线"],
+            rough_off_out=grp.outputs["粗糙度偏移"],
+            aniso_out=grp.outputs["各向异性"],
+            tangent_out=grp.outputs["切向"],
+            rough_base_role=ROLE_CHAMFER_ROUGH_BASE,
+            rough_add_role=ROLE_CHAMFER_ROUGH_ADD,
+            aniso_max_role=ROLE_CHAMFER_ANISO_MAX,
+            y_offset=-idx * 40,
+        )
+
+    _apply_chamfer_values_to_node(grp, obj)
+
+
 def _set_input_if_exists(node, name, val):
     sock = node.inputs.get(name)
     if sock is not None:
@@ -1876,8 +2520,53 @@ def _apply_sidewall_values_to_node(grp_node, obj):
     _set_input_if_exists(grp_node, "刀刃螺旋角 (度)", op.flute_helix_deg)
 
 
+def _apply_fillet_values_to_node(grp_node, obj):
+    if grp_node is None or obj is None or not hasattr(obj, "cnc_toolpath"):
+        return
+    op = obj.cnc_toolpath
+    _set_input_if_exists(grp_node, "圆角模式", FILLET_MODE_INDEX.get(op.fillet_mode, 0.0))
+    _set_input_if_exists(grp_node, "方向交换", 1.0 if op.fillet_swap_uv else 0.0)
+    _set_input_if_exists(grp_node, "圆角步距 (毫米)", op.fillet_stepover_mm)
+    _set_input_if_exists(grp_node, "球刀峰高 (微米)", op.fillet_scallop_um)
+    _set_input_if_exists(grp_node, "截面圆钝度", op.fillet_bluntness)
+    _set_input_if_exists(grp_node, "进给微纹强度", op.fillet_feed_strength)
+    _set_input_if_exists(grp_node, "进给/转速比 (毫米/齿)", op.fillet_feed_pitch_mm)
+    _set_input_if_exists(grp_node, "法线强度", op.fillet_normal_strength)
+    _set_input_if_exists(grp_node, "各向异性", op.fillet_anisotropy)
+
+
+def _apply_chamfer_values_to_node(grp_node, obj):
+    if grp_node is None or obj is None or not hasattr(obj, "cnc_toolpath"):
+        return
+    op = obj.cnc_toolpath
+    _set_input_if_exists(grp_node, "倒角模式", CHAMFER_MODE_INDEX.get(op.chamfer_mode, 0.0))
+    _set_input_if_exists(grp_node, "斜纹翻转", 1.0 if op.chamfer_flip_angle else 0.0)
+    _set_input_if_exists(grp_node, "倒角步距 (毫米)", op.chamfer_stepover_mm)
+    _set_input_if_exists(grp_node, "每齿斜纹间距 (毫米)", op.chamfer_flute_spacing_mm)
+    _set_input_if_exists(grp_node, "斜纹峰高 (微米)", op.chamfer_flute_height_um)
+    _set_input_if_exists(grp_node, "刃纹螺旋角 (度)", op.chamfer_helix_deg)
+    _set_input_if_exists(grp_node, "纵向刃纹强度", op.chamfer_edge_groove)
+    _set_input_if_exists(grp_node, "法线强度", op.chamfer_normal_strength)
+    _set_input_if_exists(grp_node, "各向异性", op.chamfer_anisotropy)
+
+
+def is_any_cnc_material(mat):
+    return (
+        is_pocket_material(mat)
+        or is_sidewall_material(mat)
+        or is_fillet_material(mat)
+        or is_chamfer_material(mat)
+    )
+
+
 def get_or_create_derived_material(obj, base_mat, kind, scene, df_image=None):
-    suffix = POCKET_MAT_SUFFIX if kind == "POCKET" else SIDEWALL_MAT_SUFFIX
+    suffix_map = {
+        "POCKET": POCKET_MAT_SUFFIX,
+        "SIDEWALL": SIDEWALL_MAT_SUFFIX,
+        "FILLET": FILLET_MAT_SUFFIX,
+        "CHAMFER": CHAMFER_MAT_SUFFIX,
+    }
+    suffix = suffix_map.get(kind, POCKET_MAT_SUFFIX)
 
     for slot in obj.material_slots:
         m = slot.material
@@ -1921,6 +2610,10 @@ def sync_derived_material(mat, obj, scene, df_image=None):
             kind = "POCKET"
         elif is_sidewall_material(mat):
             kind = "SIDEWALL"
+        elif is_fillet_material(mat):
+            kind = "FILLET"
+        elif is_chamfer_material(mat):
+            kind = "CHAMFER"
         else:
             return False
         mat[PROP_MAT_KIND] = kind
@@ -1935,8 +2628,12 @@ def sync_derived_material(mat, obj, scene, df_image=None):
     _copy_node_tree_from_base(base_mat, mat)
     if kind == "POCKET":
         _inject_pocket_nodes(mat, obj, scene, df_image=df_image)
-    else:
+    elif kind == "SIDEWALL":
         _inject_sidewall_nodes(mat, obj)
+    elif kind == "FILLET":
+        _inject_fillet_nodes(mat, obj)
+    elif kind == "CHAMFER":
+        _inject_chamfer_nodes(mat, obj)
     return True
 
 
@@ -2009,3 +2706,29 @@ def push_object_sidewall_params(obj):
         grp = _find_tagged_node(nt, ROLE_SIDEWALL_GROUP)
         if grp is not None:
             _apply_sidewall_values_to_node(grp, obj)
+
+
+def push_object_fillet_params(obj):
+    if obj is None or obj.type != "MESH":
+        return
+    for slot in obj.material_slots:
+        m = slot.material
+        if not is_fillet_material(m):
+            continue
+        nt = _ensure_material_node_tree(m)
+        grp = _find_tagged_node(nt, ROLE_FILLET_GROUP)
+        if grp is not None:
+            _apply_fillet_values_to_node(grp, obj)
+
+
+def push_object_chamfer_params(obj):
+    if obj is None or obj.type != "MESH":
+        return
+    for slot in obj.material_slots:
+        m = slot.material
+        if not is_chamfer_material(m):
+            continue
+        nt = _ensure_material_node_tree(m)
+        grp = _find_tagged_node(nt, ROLE_CHAMFER_GROUP)
+        if grp is not None:
+            _apply_chamfer_values_to_node(grp, obj)
