@@ -6,6 +6,12 @@ import bpy
 from .constants import (
     ADDON_VERSION,
     CHAMFER_MODE_MULTI,
+    DECORATIVE_MODE_CIRCULAR_CD,
+    DECORATIVE_MODE_CLOUS_DE_PARIS,
+    DECORATIVE_MODE_FAN_SCALLOP,
+    DECORATIVE_MODE_GENEVA,
+    DECORATIVE_MODE_PERLAGE,
+    DECORATIVE_MODE_WAVE_GUILLOCHE,
     FILLET_MODE_BALL_NOSE,
     PANEL_CATEGORY,
     PANEL_LABEL,
@@ -16,6 +22,7 @@ from .constants import (
     POCKET_MODE_TROCHOIDAL,
 )
 from .geometry_chamfer import get_chamfer_material_indices
+from .geometry_decorative import get_decorative_material_indices
 from .geometry_fillet import get_fillet_material_indices
 from .geometry_pocket import get_flat_material_indices, get_pocket_material_indices
 from .geometry_sidewall import get_sidewall_material_indices
@@ -24,14 +31,15 @@ from .translations import tr
 
 def _surface_flags(obj):
     if obj is None or obj.type != "MESH":
-        return False, False, False, False, False
+        return False, False, False, False, False, False
     op = obj.cnc_toolpath
     has_p = bool(get_pocket_material_indices(obj)) and (op.pocket_face_count > 0 or op.pocket_df_valid)
     has_fl = bool(get_flat_material_indices(obj)) and (op.flat_face_count > 0 or op.flat_df_valid)
+    has_dec = bool(get_decorative_material_indices(obj)) and (op.decorative_face_count > 0 or op.decorative_uv_valid)
     has_s = bool(get_sidewall_material_indices(obj)) and (op.sidewall_face_count > 0 or op.sidewall_uv_valid)
     has_f = bool(get_fillet_material_indices(obj)) and (op.fillet_face_count > 0 or op.fillet_uv_valid)
     has_c = bool(get_chamfer_material_indices(obj)) and (op.chamfer_face_count > 0 or op.chamfer_uv_valid)
-    return has_p, has_fl, has_s, has_f, has_c
+    return has_p, has_fl, has_dec, has_s, has_f, has_c
 
 
 class CNC_PT_main_panel(bpy.types.Panel):
@@ -147,6 +155,67 @@ class CNC_PT_main_panel(bpy.types.Panel):
         col.separator(factor=0.4)
         col.prop(op, res_prop)
 
+    def _draw_decorative_tab(self, layout, obj, has_dec):
+        """Dedicated UI drawer for Decorative Finish (`装饰面` / `_装饰`) — 6 horological & CNC art patterns."""
+        op = obj.cnc_toolpath
+        dm = op.decorative_mode
+
+        if has_dec and op.decorative_uv_valid:
+            status_txt = f"{tr('Ready')} · {op.decorative_face_count} {tr('Faces')} / {op.decorative_group_count} {tr('Groups')}"
+            layout.label(text=status_txt, icon="CHECKMARK")
+        elif has_dec:
+            layout.label(text="Needs Update", icon="ERROR")
+        else:
+            layout.label(text="Not assigned on active object yet (assign in Edit Mode)", icon="INFO")
+
+        # 1. Decorative Pattern & Layout
+        b_st = layout.box()
+        b_st.label(text="Decorative Pattern", icon="FORCE_VORTEX")
+        b_st.prop(op, "decorative_mode", text="")
+        if dm in (DECORATIVE_MODE_PERLAGE, DECORATIVE_MODE_GENEVA, DECORATIVE_MODE_WAVE_GUILLOCHE):
+            b_st.prop(op, "decorative_circular")
+        col_o = b_st.column(align=True)
+        col_o.prop(op, "decorative_angle")
+        if dm == DECORATIVE_MODE_CIRCULAR_CD or (
+            op.decorative_circular and dm in (DECORATIVE_MODE_PERLAGE, DECORATIVE_MODE_GENEVA, DECORATIVE_MODE_WAVE_GUILLOCHE)
+        ):
+            col_o.prop(op, "decorative_offset_x")
+            col_o.prop(op, "decorative_offset_y")
+
+        # 2. Motif Geometry (context-aware labels per pattern!)
+        b_geo = layout.box()
+        b_geo.label(text="Motif Geometry", icon="MOD_WAVE")
+        col_g = b_geo.column(align=True)
+        if dm == DECORATIVE_MODE_PERLAGE:
+            col_g.prop(op, "decorative_pattern_size_mm", text="Scale Diameter (mm)")
+            col_g.prop(op, "decorative_overlap", text="Scale Overlap")
+        elif dm == DECORATIVE_MODE_FAN_SCALLOP:
+            col_g.prop(op, "decorative_pattern_size_mm", text="Fan Diameter (mm)")
+            col_g.prop(op, "decorative_overlap", text="Scale Overlap")
+        elif dm == DECORATIVE_MODE_GENEVA:
+            col_g.prop(op, "decorative_pattern_size_mm", text="Stripe Width (mm)")
+            col_g.prop(op, "decorative_overlap", text="Arc Curvature")
+        elif dm == DECORATIVE_MODE_CIRCULAR_CD:
+            col_g.prop(op, "decorative_swirl_angle")
+        elif dm == DECORATIVE_MODE_WAVE_GUILLOCHE:
+            col_g.prop(op, "decorative_pattern_size_mm", text="Wave Period (mm)")
+            col_g.prop(op, "decorative_overlap", text="Wave Amplitude")
+            col_g.prop(op, "decorative_phase_shift")
+        elif dm == DECORATIVE_MODE_CLOUS_DE_PARIS:
+            col_g.prop(op, "decorative_pattern_size_mm", text="Hobnail Pitch (mm)")
+
+        # 3. Micro-Grooves & Shading
+        b_sh = layout.box()
+        b_sh.label(text="Micro-Grooves & Sheen", icon="SHADING_RENDERED")
+        col_s = b_sh.column(align=True)
+        if dm != DECORATIVE_MODE_CLOUS_DE_PARIS:
+            col_s.prop(op, "decorative_groove_pitch_mm")
+        col_s.prop(op, "decorative_relief_um")
+        col_s.separator(factor=0.4)
+        col_s.prop(op, "decorative_normal_strength")
+        col_s.prop(op, "decorative_anisotropy")
+        col_s.prop(op, "decorative_contrast")
+
     def _draw_sidewall_tab(self, layout, obj, has_s):
         op = obj.cnc_toolpath
         if has_s and op.sidewall_uv_valid:
@@ -256,7 +325,7 @@ class CNC_PT_main_panel(bpy.types.Panel):
         obj = context.active_object
 
         # ------------------------------------------------------------------
-        # 1. Context-Aware Quick Action Bar (5 independent surface types)
+        # 1. Context-Aware Quick Action Bar (2x3 symmetric 6-surface grid)
         # ------------------------------------------------------------------
         box_act = layout.box()
         if context.mode == "EDIT_MESH":
@@ -265,6 +334,7 @@ class CNC_PT_main_panel(bpy.types.Panel):
             row_a1.scale_y = 1.1
             row_a1.operator("cnc_toolpath.assign_pocket", text="Pocket", icon="MESH_GRID")
             row_a1.operator("cnc_toolpath.assign_flat", text="Flat Face", icon="MESH_PLANE")
+            row_a1.operator("cnc_toolpath.assign_decorative", text="Decorative Finish", icon="FORCE_VORTEX")
 
             row_a2 = box_act.row(align=True)
             row_a2.scale_y = 1.05
@@ -309,7 +379,7 @@ class CNC_PT_main_panel(bpy.types.Panel):
             box_msg.label(text="Select a mesh object to inspect or edit CNC parameters", icon="INFO")
             return
 
-        has_p, has_fl, has_s, has_f, has_c = _surface_flags(obj)
+        has_p, has_fl, has_dec, has_s, has_f, has_c = _surface_flags(obj)
 
         header = layout.row(align=True)
         header.label(text=f"{tr('Active Object')}: {obj.name}", icon="MESH_DATA")
@@ -319,6 +389,7 @@ class CNC_PT_main_panel(bpy.types.Panel):
         r_t1.scale_y = 1.12
         r_t1.prop_enum(sp, "active_ui_tab", "POCKET")
         r_t1.prop_enum(sp, "active_ui_tab", "FLAT")
+        r_t1.prop_enum(sp, "active_ui_tab", "DECORATIVE")
 
         r_t2 = col_tabs.row(align=True)
         r_t2.scale_y = 1.08
@@ -331,6 +402,8 @@ class CNC_PT_main_panel(bpy.types.Panel):
             self._draw_planar_tab(layout, obj, has_p, is_flat=False)
         elif tab == "FLAT":
             self._draw_planar_tab(layout, obj, has_fl, is_flat=True)
+        elif tab == "DECORATIVE":
+            self._draw_decorative_tab(layout, obj, has_dec)
         elif tab == "SIDEWALL":
             self._draw_sidewall_tab(layout, obj, has_s)
         elif tab == "FILLET":
@@ -358,6 +431,7 @@ class CNC_PT_object_status(bpy.types.Panel):
             if o.type == "MESH" and (
                 get_pocket_material_indices(o)
                 or get_flat_material_indices(o)
+                or get_decorative_material_indices(o)
                 or get_sidewall_material_indices(o)
                 or get_fillet_material_indices(o)
                 or get_chamfer_material_indices(o)
@@ -386,6 +460,8 @@ class CNC_PT_object_status(bpy.types.Panel):
                 tags.append(f"{tr('Pocket')}:{op_i.pocket_face_count}")
             if op_i.flat_face_count > 0:
                 tags.append(f"{tr('Flat Face')}:{op_i.flat_face_count}")
+            if op_i.decorative_face_count > 0:
+                tags.append(f"{tr('Decorative Finish')}:{op_i.decorative_face_count}")
             if op_i.sidewall_face_count > 0:
                 tags.append(f"{tr('Sidewall')}:{op_i.sidewall_face_count}")
             if op_i.fillet_face_count > 0:

@@ -7,9 +7,12 @@ from collections import deque
 import bpy
 
 from .constants import (
+    ATTR_DECORATIVE_U,
     ATTR_SIDEWALL_AXIS,
     CHAMFER_MAT_SUFFIX,
     CHAMFER_MODE_INDEX,
+    DECORATIVE_MAT_SUFFIX,
+    DECORATIVE_MODE_INDEX,
     DEFAULT_CHAMFER_ANISOTROPY,
     DEFAULT_CHAMFER_EDGE_GROOVE,
     DEFAULT_CHAMFER_FLUTE_HEIGHT_UM,
@@ -49,6 +52,7 @@ from .constants import (
     FILLET_MODE_INDEX,
     FLAT_MAT_SUFFIX,
     NG_CHAMFER_NAME,
+    NG_DECORATIVE_NAME,
     NG_FILLET_NAME,
     NG_POCKET_NAME,
     NG_SIDEWALL_NAME,
@@ -64,6 +68,14 @@ from .constants import (
     ROLE_CHAMFER_ROUGH_BASE,
     ROLE_CHAMFER_TANGENT,
     ROLE_CHAMFER_UV,
+    ROLE_DECORATIVE_ANISO_MAX,
+    ROLE_DECORATIVE_GROUP,
+    ROLE_DECORATIVE_ROUGH_ADD,
+    ROLE_DECORATIVE_ROUGH_BASE,
+    ROLE_DECORATIVE_TANGENT,
+    ROLE_DECORATIVE_U_ATTR,
+    ROLE_DECORATIVE_U_XFORM,
+    ROLE_DECORATIVE_UV,
     ROLE_FILLET_ANISO_MAX,
     ROLE_FILLET_GROUP,
     ROLE_FILLET_ROUGH_ADD,
@@ -91,6 +103,7 @@ from .constants import (
     ROLE_SIDEWALL_UV,
     SIDEWALL_MAT_SUFFIX,
     UV_CHAMFER,
+    UV_DECORATIVE,
     UV_FILLET,
     UV_FLAT_DF,
     UV_FLAT_LOCAL,
@@ -99,9 +112,11 @@ from .constants import (
     UV_SIDEWALL,
 )
 from .geometry_chamfer import is_chamfer_material
+from .geometry_decorative import is_decorative_material
 from .geometry_fillet import is_fillet_material
 from .geometry_pocket import is_flat_material, is_pocket_material
 from .geometry_sidewall import is_sidewall_material
+from .shaders_decorative import ensure_decorative_node_group
 
 
 # ---------------------------------------------------------------------------
@@ -2075,7 +2090,7 @@ def get_base_material(mat):
         if bm is not None:
             return bm
     name = mat.name
-    for suffix in (POCKET_MAT_SUFFIX, FLAT_MAT_SUFFIX, SIDEWALL_MAT_SUFFIX, FILLET_MAT_SUFFIX, CHAMFER_MAT_SUFFIX):
+    for suffix in (POCKET_MAT_SUFFIX, FLAT_MAT_SUFFIX, DECORATIVE_MAT_SUFFIX, SIDEWALL_MAT_SUFFIX, FILLET_MAT_SUFFIX, CHAMFER_MAT_SUFFIX):
         idx = name.find(suffix)
         if idx > 0:
             candidate = bpy.data.materials.get(name[:idx])
@@ -2664,6 +2679,86 @@ def _inject_chamfer_nodes(mat, obj):
         )
 
 
+def _inject_decorative_nodes(mat, obj):
+    """Inject the `CNC 装饰面刀路法线` v2.4 node network into ALL active BSDFs (zero MikkTSpace flips)."""
+    nt = _ensure_material_node_tree(mat)
+    nodes = nt.nodes
+    links = nt.links
+    bsdfs = _find_active_bsdfs(nt)
+    primary = bsdfs[0]
+    bx, by = primary.location.x, primary.location.y
+
+    uv_dec = nodes.new("ShaderNodeUVMap")
+    uv_dec.uv_map = UV_DECORATIVE
+    uv_dec.label = "装饰面专用坐标"
+    uv_dec.location = (bx - 1220, by - 140)
+    uv_dec[NODE_TAG_PROP] = ROLE_DECORATIVE_UV
+
+    attr_u = nodes.new("ShaderNodeAttribute")
+    attr_u.attribute_name = ATTR_DECORATIVE_U
+    attr_u.label = "装饰面U方向属性"
+    attr_u.location = (bx - 1420, by - 360)
+    attr_u[NODE_TAG_PROP] = ROLE_DECORATIVE_U_ATTR
+
+    xform_u = nodes.new("ShaderNodeVectorTransform")
+    xform_u.vector_type = "VECTOR"
+    xform_u.convert_from = "OBJECT"
+    xform_u.convert_to = "WORLD"
+    xform_u.label = "U方向对象→世界空间"
+    xform_u.location = (bx - 1220, by - 360)
+    xform_u[NODE_TAG_PROP] = ROLE_DECORATIVE_U_XFORM
+    links.new(attr_u.outputs["Vector"], xform_u.inputs["Vector"])
+
+    tan_dec = nodes.new("ShaderNodeTangent")
+    tan_dec.direction_type = "UV_MAP"
+    tan_dec.uv_map = UV_DECORATIVE
+    tan_dec.label = "装饰面回退切线"
+    tan_dec.location = (bx - 1220, by - 560)
+    tan_dec[NODE_TAG_PROP] = ROLE_DECORATIVE_TANGENT
+
+    u_len = _new_vec_math(nodes, "LENGTH", (bx - 1040, by - 280))
+    links.new(xform_u.outputs["Vector"], u_len.inputs[0])
+    u_ok = _new_math(nodes, "GREATER_THAN", (bx - 900, by - 280), val1=0.001)
+    links.new(u_len.outputs["Value"], u_ok.inputs[0])
+
+    u_pick = _new_mix(nodes, "VECTOR", (bx - 900, by - 420))
+    fp, ap, bp, rp = _mix_sockets(u_pick)
+    links.new(u_ok.outputs[0], fp)
+    links.new(tan_dec.outputs["Tangent"], ap)
+    links.new(xform_u.outputs["Vector"], bp)
+
+    u_world = _new_vec_math(nodes, "NORMALIZE", (bx - 760, by - 420))
+    links.new(rp, u_world.inputs[0])
+
+    geom = nodes.new("ShaderNodeNewGeometry")
+    geom.location = (bx - 940, by + 160)
+
+    ng = ensure_decorative_node_group()
+    extra_links = [
+        (u_world.outputs["Vector"], "平面U切线"),
+        (uv_dec.outputs["UV"], "专用坐标"),
+    ]
+    norm_cache = {}
+    for idx, bsdf in enumerate(bsdfs):
+        grp = _get_or_create_group_per_normal(
+            nt, bsdf, ng, NG_DECORATIVE_NAME, ROLE_DECORATIVE_GROUP, "基础法线",
+            geom.outputs["Normal"], extra_links, norm_cache, y_offset=-idx * 40,
+        )
+        _apply_decorative_values_to_node(grp, obj)
+        _wire_bsdf_outputs(
+            nt,
+            bsdf,
+            normal_out=grp.outputs["法线"],
+            rough_off_out=grp.outputs["粗糙度偏移"],
+            aniso_out=grp.outputs["各向异性"],
+            tangent_out=grp.outputs["切向"],
+            rough_base_role=ROLE_DECORATIVE_ROUGH_BASE,
+            rough_add_role=ROLE_DECORATIVE_ROUGH_ADD,
+            aniso_max_role=ROLE_DECORATIVE_ANISO_MAX,
+            y_offset=-idx * 40,
+        )
+
+
 def _set_input_if_exists(node, name, val):
     sock = node.inputs.get(name)
     if sock is not None:
@@ -2756,10 +2851,31 @@ def _apply_chamfer_values_to_node(grp_node, obj):
     _set_input_if_exists(grp_node, "各向异性", op.chamfer_anisotropy)
 
 
+def _apply_decorative_values_to_node(grp_node, obj):
+    if grp_node is None or obj is None or not hasattr(obj, "cnc_toolpath"):
+        return
+    op = obj.cnc_toolpath
+    _set_input_if_exists(grp_node, "装饰模式", DECORATIVE_MODE_INDEX.get(op.decorative_mode, 0.0))
+    _set_input_if_exists(grp_node, "环形排布", 1.0 if op.decorative_circular else 0.0)
+    _set_input_if_exists(grp_node, "纹路角度 (度)", op.decorative_angle)
+    _set_input_if_exists(grp_node, "中心 X 偏移 (毫米)", op.decorative_offset_x)
+    _set_input_if_exists(grp_node, "中心 Y 偏移 (毫米)", op.decorative_offset_y)
+    _set_input_if_exists(grp_node, "图案尺寸 (毫米)", op.decorative_pattern_size_mm)
+    _set_input_if_exists(grp_node, "重叠/振幅/曲率", op.decorative_overlap)
+    _set_input_if_exists(grp_node, "交错相位", op.decorative_phase_shift)
+    _set_input_if_exists(grp_node, "放射倾角 (度)", op.decorative_swirl_angle)
+    _set_input_if_exists(grp_node, "微槽间距 (毫米)", op.decorative_groove_pitch_mm)
+    _set_input_if_exists(grp_node, "纹路深度 (微米)", op.decorative_relief_um)
+    _set_input_if_exists(grp_node, "法线强度", op.decorative_normal_strength)
+    _set_input_if_exists(grp_node, "装饰各向异性", op.decorative_anisotropy)
+    _set_input_if_exists(grp_node, "光影反差", op.decorative_contrast)
+
+
 def is_any_cnc_material(mat):
     return (
         is_pocket_material(mat)
         or is_flat_material(mat)
+        or is_decorative_material(mat)
         or is_sidewall_material(mat)
         or is_fillet_material(mat)
         or is_chamfer_material(mat)
@@ -2796,6 +2912,7 @@ def get_or_create_derived_material(obj, base_mat, kind, scene, df_image=None):
     suffix_map = {
         "POCKET": POCKET_MAT_SUFFIX,
         "FLAT": FLAT_MAT_SUFFIX,
+        "DECORATIVE": DECORATIVE_MAT_SUFFIX,
         "SIDEWALL": SIDEWALL_MAT_SUFFIX,
         "FILLET": FILLET_MAT_SUFFIX,
         "CHAMFER": CHAMFER_MAT_SUFFIX,
@@ -2841,6 +2958,8 @@ def sync_derived_material(mat, obj, scene, df_image=None):
             kind = "POCKET"
         elif is_flat_material(mat):
             kind = "FLAT"
+        elif is_decorative_material(mat):
+            kind = "DECORATIVE"
         elif is_sidewall_material(mat):
             kind = "SIDEWALL"
         elif is_fillet_material(mat):
@@ -2863,6 +2982,8 @@ def sync_derived_material(mat, obj, scene, df_image=None):
         _inject_pocket_nodes(mat, obj, scene, df_image=df_image, kind="POCKET")
     elif kind == "FLAT":
         _inject_pocket_nodes(mat, obj, scene, df_image=df_image, kind="FLAT")
+    elif kind == "DECORATIVE":
+        _inject_decorative_nodes(mat, obj)
     elif kind == "SIDEWALL":
         _inject_sidewall_nodes(mat, obj)
     elif kind == "FILLET":
@@ -2975,9 +3096,25 @@ def push_object_chamfer_params(obj):
             _apply_chamfer_values_to_node(grp, obj)
 
 
+def push_object_decorative_params(obj):
+    if obj is None or obj.type != "MESH":
+        return
+    for slot in obj.material_slots:
+        if not is_decorative_material(slot.material):
+            continue
+        m = _ensure_unique_object_slot_material(obj, slot)
+        nt = _ensure_material_node_tree(m)
+        if _find_tagged_node(nt, ROLE_DECORATIVE_GROUP) is None:
+            sync_derived_material(m, obj, scene=None)
+            continue
+        for grp in _find_all_tagged_nodes(nt, ROLE_DECORATIVE_GROUP):
+            _apply_decorative_values_to_node(grp, obj)
+
+
 def push_all_object_params(obj, scene=None):
     push_object_pocket_params(obj, scene)
     push_object_flat_params(obj, scene)
+    push_object_decorative_params(obj)
     push_object_sidewall_params(obj)
     push_object_fillet_params(obj)
     push_object_chamfer_params(obj)

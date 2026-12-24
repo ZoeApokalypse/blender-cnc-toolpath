@@ -14,6 +14,10 @@ from .geometry_chamfer import (
     build_object_chamfer_uvs,
     get_chamfer_material_indices,
 )
+from .geometry_decorative import (
+    build_object_decorative_uvs,
+    get_decorative_material_indices,
+)
 from .geometry_fillet import (
     build_object_fillet_uvs,
     get_fillet_material_indices,
@@ -38,6 +42,7 @@ from .presets import (
 )
 from .shaders import (
     ensure_chamfer_node_group,
+    ensure_decorative_node_group,
     ensure_default_base_material,
     ensure_fillet_node_group,
     ensure_pocket_node_group,
@@ -47,6 +52,7 @@ from .shaders import (
     is_any_cnc_material,
     push_all_object_params,
     push_object_chamfer_params,
+    push_object_decorative_params,
     push_object_fillet_params,
     push_object_flat_params,
     push_object_pocket_params,
@@ -68,10 +74,11 @@ def _ensure_slot_index(obj, mat):
 
 def _object_has_cnc_slots(obj):
     if obj is None or obj.type != "MESH":
-        return False, False, False, False, False
+        return False, False, False, False, False, False
     return (
         bool(get_pocket_material_indices(obj)),
         bool(get_flat_material_indices(obj)),
+        bool(get_decorative_material_indices(obj)),
         bool(get_sidewall_material_indices(obj)),
         bool(get_fillet_material_indices(obj)),
         bool(get_chamfer_material_indices(obj)),
@@ -80,20 +87,23 @@ def _object_has_cnc_slots(obj):
 
 def _count_cnc_faces_fast(obj):
     if obj is None or obj.type != "MESH":
-        return 0, 0, 0, 0, 0
+        return 0, 0, 0, 0, 0, 0
     p_slots = get_pocket_material_indices(obj)
     fl_slots = get_flat_material_indices(obj)
+    dec_slots = get_decorative_material_indices(obj)
     s_slots = get_sidewall_material_indices(obj)
     f_slots = get_fillet_material_indices(obj)
     c_slots = get_chamfer_material_indices(obj)
-    p_cnt = fl_cnt = s_cnt = f_cnt = c_cnt = 0
-    if p_slots or fl_slots or s_slots or f_slots or c_slots:
+    p_cnt = fl_cnt = dec_cnt = s_cnt = f_cnt = c_cnt = 0
+    if p_slots or fl_slots or dec_slots or s_slots or f_slots or c_slots:
         for poly in obj.data.polygons:
             mi = poly.material_index
             if mi in p_slots:
                 p_cnt += 1
             elif mi in fl_slots:
                 fl_cnt += 1
+            elif mi in dec_slots:
+                dec_cnt += 1
             elif mi in s_slots:
                 s_cnt += 1
             elif mi in f_slots:
@@ -103,6 +113,7 @@ def _count_cnc_faces_fast(obj):
     op = obj.cnc_toolpath
     op.pocket_face_count = p_cnt
     op.flat_face_count = fl_cnt
+    op.decorative_face_count = dec_cnt
     op.sidewall_face_count = s_cnt
     op.fillet_face_count = f_cnt
     op.chamfer_face_count = c_cnt
@@ -112,6 +123,9 @@ def _count_cnc_faces_fast(obj):
     if fl_cnt == 0:
         op.flat_group_count = 0
         op.flat_df_valid = False
+    if dec_cnt == 0:
+        op.decorative_group_count = 0
+        op.decorative_uv_valid = False
     if s_cnt == 0:
         op.sidewall_group_count = 0
         op.sidewall_uv_valid = False
@@ -121,12 +135,12 @@ def _count_cnc_faces_fast(obj):
     if c_cnt == 0:
         op.chamfer_group_count = 0
         op.chamfer_uv_valid = False
-    return p_cnt, fl_cnt, s_cnt, f_cnt, c_cnt
+    return p_cnt, fl_cnt, dec_cnt, s_cnt, f_cnt, c_cnt
 
 
 def _rebuild_object_cnc_data(obj, scene):
-    """Rebuild distance fields & UVs for all 5 assigned CNC surface types on obj."""
-    p_cnt, fl_cnt, s_cnt, f_cnt, c_cnt = _count_cnc_faces_fast(obj)
+    """Rebuild distance fields & UVs for all 6 assigned CNC surface types on obj."""
+    p_cnt, fl_cnt, dec_cnt, s_cnt, f_cnt, c_cnt = _count_cnc_faces_fast(obj)
     if p_cnt > 0:
         res = bake_object_pocket_distance_field(obj, scene)
         update_pocket_material_image(obj, res.get("image"), scene)
@@ -135,6 +149,9 @@ def _rebuild_object_cnc_data(obj, scene):
         res = bake_object_flat_distance_field(obj, scene)
         update_flat_material_image(obj, res.get("image"), scene)
         push_object_flat_params(obj, scene)
+    if dec_cnt > 0:
+        build_object_decorative_uvs(obj)
+        push_object_decorative_params(obj)
     if s_cnt > 0:
         build_object_sidewall_uvs(obj)
         push_object_sidewall_params(obj)
@@ -144,12 +161,13 @@ def _rebuild_object_cnc_data(obj, scene):
     if c_cnt > 0:
         build_object_chamfer_uvs(obj)
         push_object_chamfer_params(obj)
-    return p_cnt, fl_cnt, s_cnt, f_cnt, c_cnt
+    return p_cnt, fl_cnt, dec_cnt, s_cnt, f_cnt, c_cnt
 
 
 def _assign_selected_faces(context, kind):
     scene = context.scene
     ensure_pocket_node_group()
+    ensure_decorative_node_group()
     ensure_sidewall_node_group()
     ensure_fillet_node_group()
     ensure_chamfer_node_group()
@@ -203,7 +221,7 @@ def _assign_selected_faces(context, kind):
     for obj in touched_objs:
         _rebuild_object_cnc_data(obj, scene)
 
-    if kind in ("POCKET", "FLAT", "SIDEWALL", "FILLET", "CHAMFER"):
+    if kind in ("POCKET", "FLAT", "DECORATIVE", "SIDEWALL", "FILLET", "CHAMFER"):
         scene.cnc_toolpath.active_ui_tab = kind
 
     return total_assigned, touched_objs
@@ -218,6 +236,7 @@ class CNC_OT_init_system(bpy.types.Operator):
     def execute(self, context):
         scene = context.scene
         ensure_pocket_node_group(force_rebuild=True)
+        ensure_decorative_node_group(force_rebuild=True)
         ensure_sidewall_node_group(force_rebuild=True)
         ensure_fillet_node_group(force_rebuild=True)
         ensure_chamfer_node_group(force_rebuild=True)
@@ -288,6 +307,25 @@ class CNC_OT_assign_flat(bpy.types.Operator):
             self.report({"WARNING"}, tr("Please select at least one face in Edit Mode"))
             return {"CANCELLED"}
         self.report({"INFO"}, f"{tr('Flat Face')}: {count} {tr('Faces')}")
+        return {"FINISHED"}
+
+
+class CNC_OT_assign_decorative(bpy.types.Operator):
+    bl_idname = "cnc_toolpath.assign_decorative"
+    bl_label = "Assign Decorative"
+    bl_description = "Convert selected faces into artistic CNC / horological decorative surfaces (Perlage, Geneva Stripes, CD/Sunburst, Guilloché)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "EDIT_MESH" and context.active_object is not None
+
+    def execute(self, context):
+        count, _objs = _assign_selected_faces(context, "DECORATIVE")
+        if count == 0:
+            self.report({"WARNING"}, tr("Please select at least one face in Edit Mode"))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"{tr('Decorative Finish')}: {count} {tr('Faces')}")
         return {"FINISHED"}
 
 
@@ -683,6 +721,7 @@ class CNC_OT_delete_preset(bpy.types.Operator):
 
 def _update_objects(objects, scene):
     ensure_pocket_node_group()
+    ensure_decorative_node_group()
     ensure_sidewall_node_group()
     ensure_fillet_node_group()
     ensure_chamfer_node_group()
@@ -751,6 +790,7 @@ class CNC_OT_resync_base(bpy.types.Operator):
     def execute(self, context):
         scene = context.scene
         ensure_pocket_node_group()
+        ensure_decorative_node_group()
         ensure_sidewall_node_group()
         ensure_fillet_node_group()
         ensure_chamfer_node_group()
@@ -813,6 +853,7 @@ CLASSES = (
     CNC_OT_init_system,
     CNC_OT_assign_pocket,
     CNC_OT_assign_flat,
+    CNC_OT_assign_decorative,
     CNC_OT_assign_sidewall,
     CNC_OT_assign_fillet,
     CNC_OT_assign_chamfer,

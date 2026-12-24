@@ -3,11 +3,11 @@
 
 bl_info = {
     "name": "CNC Toolpath Generator (CNC 刀路)",
-    "author": "CNC Toolpath v2.3",
-    "version": (2, 3, 1),
+    "author": "CNC Toolpath v2.4",
+    "version": (2, 4, 0),
     "blender": (5, 2, 0),
     "location": "View3D > Sidebar (N) > CNC Toolpath",
-    "description": "Per-object physically grounded CNC toolmark generator for Pockets, Flats, Sidewalls, Fillets, and Chamfers (EN/ZH/JA)",
+    "description": "Per-object physically grounded CNC & horological decorative toolmark generator for Pockets, Flats, Decorative, Sidewalls, Fillets, and Chamfers (EN/ZH/JA)",
     "category": "Material",
 }
 
@@ -18,10 +18,12 @@ if "bpy" in locals():
         "constants",
         "translations",
         "geometry_pocket",
+        "geometry_decorative",
         "geometry_sidewall",
         "geometry_ribbon",
         "geometry_fillet",
         "geometry_chamfer",
+        "shaders_decorative",
         "shaders",
         "presets",
         "properties",
@@ -37,6 +39,7 @@ from bpy.props import PointerProperty
 from . import (
     constants,
     geometry_chamfer,
+    geometry_decorative,
     geometry_fillet,
     geometry_pocket,
     geometry_ribbon,
@@ -45,6 +48,7 @@ from . import (
     presets,
     properties,
     shaders,
+    shaders_decorative,
     translations,
     ui,
 )

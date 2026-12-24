@@ -13,6 +13,12 @@ from bpy.props import (
 from .constants import (
     CHAMFER_MODE_MULTI,
     CHAMFER_MODE_SINGLE,
+    DECORATIVE_MODE_CIRCULAR_CD,
+    DECORATIVE_MODE_CLOUS_DE_PARIS,
+    DECORATIVE_MODE_FAN_SCALLOP,
+    DECORATIVE_MODE_GENEVA,
+    DECORATIVE_MODE_PERLAGE,
+    DECORATIVE_MODE_WAVE_GUILLOCHE,
     DEFAULT_CHAMFER_ANISOTROPY,
     DEFAULT_CHAMFER_EDGE_GROOVE,
     DEFAULT_CHAMFER_FLUTE_HEIGHT_UM,
@@ -24,6 +30,20 @@ from .constants import (
     DEFAULT_CORNER_SMOOTH_MM,
     DEFAULT_CUTTER_BLUNTNESS,
     DEFAULT_CUTTER_DIAMETER_MM,
+    DEFAULT_DECORATIVE_ANGLE_DEG,
+    DEFAULT_DECORATIVE_ANISOTROPY,
+    DEFAULT_DECORATIVE_CIRCULAR,
+    DEFAULT_DECORATIVE_CONTRAST,
+    DEFAULT_DECORATIVE_GROOVE_PITCH_MM,
+    DEFAULT_DECORATIVE_MODE,
+    DEFAULT_DECORATIVE_NORMAL_STRENGTH,
+    DEFAULT_DECORATIVE_OFFSET_X_MM,
+    DEFAULT_DECORATIVE_OFFSET_Y_MM,
+    DEFAULT_DECORATIVE_OVERLAP,
+    DEFAULT_DECORATIVE_PATTERN_SIZE_MM,
+    DEFAULT_DECORATIVE_PHASE_SHIFT,
+    DEFAULT_DECORATIVE_RELIEF_UM,
+    DEFAULT_DECORATIVE_SWIRL_ANGLE_DEG,
     DEFAULT_FACET_DEFLECTION_DEG,
     DEFAULT_FEED_ARC_STRENGTH,
     DEFAULT_FEED_PER_TOOTH_MM,
@@ -65,11 +85,21 @@ from .geometry_sidewall import build_object_sidewall_uvs
 from .presets import get_preset_enum_items
 from .shaders import (
     push_object_chamfer_params,
+    push_object_decorative_params,
     push_object_fillet_params,
     push_object_flat_params,
     push_object_pocket_params,
     push_object_sidewall_params,
 )
+
+_DECORATIVE_MODE_ITEMS = [
+    (DECORATIVE_MODE_PERLAGE, "Perlage (Fish Scale)", "Overlapping circular engine-turned swirls (linear rows or concentric watch-plate rings)", "", 0),
+    (DECORATIVE_MODE_GENEVA, "Côtes de Genève", "Swiss Geneva stripes with sweeping cup-wheel micro-arcs and crisp borders (straight or circular)", "", 1),
+    (DECORATIVE_MODE_CIRCULAR_CD, "Circular CD / Sunburst", "Concentric watchback CD turning (0°), horological snailing (45°), and radial sunburst (90°)", "", 2),
+    (DECORATIVE_MODE_WAVE_GUILLOCHE, "Guilloché Waves", "Rose-engine sinusoidal water waves & Barleycorn moiré interference (linear or radial solar)", "", 3),
+    (DECORATIVE_MODE_FAN_SCALLOP, "Peacock Fan Scales", "Layered overlapping Seigaiha / peacock fan-scale sculptural CNC arches", "", 4),
+    (DECORATIVE_MODE_CLOUS_DE_PARIS, "Clous de Paris (Hobnail)", "Diamond-cut 45° pyramidal hobnail grid with crisp alternating facet glints", "", 5),
+]
 
 _PLANAR_MODE_ITEMS = [
     (POCKET_MODE_CONTOUR, "Contour Offset", "Offset rings following exact 2D pocket boundaries"),
@@ -130,6 +160,12 @@ def _on_object_chamfer_update(self, context):
         push_object_chamfer_params(obj)
 
 
+def _on_object_decorative_update(self, context):
+    obj = getattr(self, "id_data", None)
+    if obj is not None:
+        push_object_decorative_params(obj)
+
+
 class CNCToolpathSceneSettings(bpy.types.PropertyGroup):
     """Scene-level UI navigation, preset picker, and EXR cache path only.
     All 5 machining surface parameter sets live per-object on CNCToolpathObjectSettings.
@@ -142,10 +178,11 @@ class CNCToolpathSceneSettings(bpy.types.PropertyGroup):
     )
     active_ui_tab: EnumProperty(
         name="Active Tab",
-        description="Switch between Pocket, Flat, Sidewall, Fillet, and Chamfer parameter views",
+        description="Switch between Pocket, Flat, Decorative, Sidewall, Fillet, and Chamfer parameter views",
         items=[
             ("POCKET", "Pocket", "Pocket milling parameters", "MESH_GRID", 0),
             ("FLAT", "Flat Face", "Flat face milling parameters", "MESH_PLANE", 1),
+            ("DECORATIVE", "Decorative Finish", "Artistic & horological CNC decorative finishes", "FORCE_VORTEX", 5),
             ("SIDEWALL", "Sidewall", "Vertical sidewall milling parameters", "MOD_ARRAY", 2),
             ("FILLET", "Fillet", "Curved fillet machining parameters", "SPHERECURVE", 3),
             ("CHAMFER", "Chamfer", "Angled chamfer & countersink parameters", "MOD_BEVEL", 4),
@@ -871,7 +908,152 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
     )
 
     # =====================================================================
-    # Runtime cached metadata for all 5 surface types
+    # 6. Decorative Finish (`装饰面` / `_装饰`) — Horological & Artistic CNC
+    # =====================================================================
+    decorative_mode: EnumProperty(
+        name="Decorative Pattern",
+        description="Artistic CNC / haute horlogerie surface decoration pattern",
+        items=_DECORATIVE_MODE_ITEMS,
+        default=DEFAULT_DECORATIVE_MODE,
+        update=_on_object_decorative_update,
+    )
+    decorative_circular: BoolProperty(
+        name="Circular Layout",
+        description="Arrange pattern radially around center (concentric watch-plate Perlage, circular Geneva rotor, or solar guilloché)",
+        default=DEFAULT_DECORATIVE_CIRCULAR,
+        update=_on_object_decorative_update,
+    )
+    decorative_angle: FloatProperty(
+        name="Pattern Angle (°)",
+        description="In-plane orientation angle of the decorative pattern (degrees)",
+        default=DEFAULT_DECORATIVE_ANGLE_DEG,
+        min=-180.0,
+        max=180.0,
+        precision=1,
+        step=100,
+        update=_on_object_decorative_update,
+    )
+    decorative_offset_x: FloatProperty(
+        name="Center Offset X (mm)",
+        description="Pattern center X offset in physical local millimeters (0 = auto island centroid)",
+        default=DEFAULT_DECORATIVE_OFFSET_X_MM,
+        soft_min=-100.0,
+        soft_max=100.0,
+        precision=2,
+        step=50,
+        update=_on_object_decorative_update,
+    )
+    decorative_offset_y: FloatProperty(
+        name="Center Offset Y (mm)",
+        description="Pattern center Y offset in physical local millimeters (0 = auto island centroid)",
+        default=DEFAULT_DECORATIVE_OFFSET_Y_MM,
+        soft_min=-100.0,
+        soft_max=100.0,
+        precision=2,
+        step=50,
+        update=_on_object_decorative_update,
+    )
+    decorative_pattern_size_mm: FloatProperty(
+        name="Pattern Scale (mm)",
+        description="Primary motif dimension: perlage/fan diameter, Geneva stripe width, wave wavelength, or hobnail pitch (mm)",
+        default=DEFAULT_DECORATIVE_PATTERN_SIZE_MM,
+        min=0.15,
+        soft_min=0.40,
+        soft_max=15.0,
+        max=200.0,
+        precision=2,
+        step=10,
+        update=_on_object_decorative_update,
+    )
+    decorative_overlap: FloatProperty(
+        name="Scale Overlap",
+        description="Perlage/fan scale overlap ratio, Geneva cup-wheel arc curvature, or guilloché wave amplitude",
+        default=DEFAULT_DECORATIVE_OVERLAP,
+        min=0.0,
+        max=0.95,
+        precision=2,
+        step=2,
+        update=_on_object_decorative_update,
+    )
+    decorative_phase_shift: FloatProperty(
+        name="Wave Interlace",
+        description="Interleaved wave phase shift (0 = flowing parallel water ripples; 0.5 = Barleycorn diamond interference)",
+        default=DEFAULT_DECORATIVE_PHASE_SHIFT,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        step=2,
+        update=_on_object_decorative_update,
+    )
+    decorative_swirl_angle: FloatProperty(
+        name="Swirl / Ray Angle (°)",
+        description="0° = Concentric CD circles, 45° = Snailing (Colimaçonnage), 90° = Radial Sunburst (Soleillage)",
+        default=DEFAULT_DECORATIVE_SWIRL_ANGLE_DEG,
+        min=0.0,
+        max=90.0,
+        precision=1,
+        step=100,
+        update=_on_object_decorative_update,
+    )
+    decorative_groove_pitch_mm: FloatProperty(
+        name="Micro-Groove Pitch (mm)",
+        description="Fine spacing of abrasive micro-circles, CD rings, Geneva micro-arcs, or guilloché grooves (mm)",
+        default=DEFAULT_DECORATIVE_GROOVE_PITCH_MM,
+        min=0.015,
+        soft_min=0.03,
+        soft_max=1.20,
+        max=20.0,
+        precision=3,
+        step=1,
+        update=_on_object_decorative_update,
+    )
+    decorative_relief_um: FloatProperty(
+        name="Relief Depth (µm)",
+        description="Physical micro-topography relief depth of the decorative engraving (µm)",
+        default=DEFAULT_DECORATIVE_RELIEF_UM,
+        min=0.0,
+        soft_min=0.0,
+        soft_max=120.0,
+        max=1000.0,
+        precision=1,
+        step=50,
+        update=_on_object_decorative_update,
+    )
+    decorative_normal_strength: FloatProperty(
+        name="Normal Strength",
+        description="Overall bump/normal intensity on decorative surfaces",
+        default=DEFAULT_DECORATIVE_NORMAL_STRENGTH,
+        min=0.0,
+        soft_min=0.0,
+        soft_max=3.0,
+        max=10.0,
+        precision=2,
+        step=5,
+        update=_on_object_decorative_update,
+    )
+    decorative_anisotropy: FloatProperty(
+        name="Decorative Anisotropy",
+        description="Directional metallic luster following each swirl, stripe arc, CD circle, or wave crest",
+        default=DEFAULT_DECORATIVE_ANISOTROPY,
+        min=0.0,
+        max=0.95,
+        precision=2,
+        step=2,
+        update=_on_object_decorative_update,
+    )
+    decorative_contrast: FloatProperty(
+        name="Sheen Contrast",
+        description="Zero-mean per-scale / per-stripe micro-roughness and depth contrast (preserves exact base roughness)",
+        default=DEFAULT_DECORATIVE_CONTRAST,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        step=2,
+        update=_on_object_decorative_update,
+    )
+
+    # =====================================================================
+    # Runtime cached metadata for all 6 surface types
     # =====================================================================
     pocket_face_count: IntProperty(default=0)
     pocket_group_count: IntProperty(default=0)
@@ -882,6 +1064,10 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
     flat_group_count: IntProperty(default=0)
     flat_df_valid: BoolProperty(default=False)
     flat_df_image_name: StringProperty(default="")
+
+    decorative_face_count: IntProperty(default=0)
+    decorative_group_count: IntProperty(default=0)
+    decorative_uv_valid: BoolProperty(default=False)
 
     sidewall_face_count: IntProperty(default=0)
     sidewall_group_count: IntProperty(default=0)
