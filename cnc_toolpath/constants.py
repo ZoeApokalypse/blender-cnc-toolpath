@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Shared constants and identifiers for the CNC Toolpath addon (v2.2)."""
 
-ADDON_VERSION = "2.2.0"
+ADDON_VERSION = "2.2.1"
 PANEL_CATEGORY = "CNC Toolpath"
 PANEL_LABEL = "CNC Toolpath"
 

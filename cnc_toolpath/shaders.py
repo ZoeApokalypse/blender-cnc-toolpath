@@ -262,6 +262,10 @@ def _find_tagged_node(nt, role):
     return next((n for n in nt.nodes if n.get(NODE_TAG_PROP) == role), None)
 
 
+def _find_all_tagged_nodes(nt, role):
+    return [n for n in nt.nodes if n.get(NODE_TAG_PROP) == role]
+
+
 def _clear_node_group(ng):
     ng.nodes.clear()
     ng.interface.clear()
@@ -2093,6 +2097,42 @@ def _copy_node_tree_from_base(src_mat, dst_mat):
                 de.position = se.position
                 de.color = tuple(se.color)
 
+        # Deep-copy CurveMapping for FloatCurve / RGBCurve / VectorCurve nodes!
+        if hasattr(sn, "mapping") and sn.mapping is not None and hasattr(sn.mapping, "curves"):
+            sm = sn.mapping
+            dm = dn.mapping
+            for attr in ("use_clip", "clip_min_x", "clip_min_y", "clip_max_x", "clip_max_y", "extend"):
+                if hasattr(sm, attr) and hasattr(dm, attr):
+                    try:
+                        setattr(dm, attr, getattr(sm, attr))
+                    except Exception:
+                        pass
+            for sc, dc in zip(sm.curves, dm.curves):
+                while len(dc.points) > len(sc.points):
+                    dc.points.remove(dc.points[-1])
+                while len(dc.points) < len(sc.points):
+                    dc.points.new(0.5, 0.5)
+                for sp_pt, dp_pt in zip(sc.points, dc.points):
+                    dp_pt.location = tuple(sp_pt.location)
+                    if hasattr(sp_pt, "handle_type") and hasattr(dp_pt, "handle_type"):
+                        try:
+                            dp_pt.handle_type = sp_pt.handle_type
+                        except Exception:
+                            pass
+            try:
+                dm.update()
+            except Exception:
+                pass
+
+        # Copy ImageUser timing settings for animated/sequence textures
+        if hasattr(sn, "image_user") and sn.image_user is not None and hasattr(dn, "image_user"):
+            for attr in ("frame_duration", "frame_start", "frame_offset", "use_cyclic", "use_auto_refresh"):
+                if hasattr(sn.image_user, attr):
+                    try:
+                        setattr(dn.image_user, attr, getattr(sn.image_user, attr))
+                    except Exception:
+                        pass
+
         for si, di in zip(sn.inputs, dn.inputs):
             if hasattr(si, "default_value") and hasattr(di, "default_value"):
                 try:
@@ -2121,26 +2161,61 @@ def _copy_node_tree_from_base(src_mat, dst_mat):
 
 
 def _wire_bsdf_outputs(nt, bsdf, normal_out, rough_off_out, aniso_out, tangent_out, rough_base_role, rough_add_role, aniso_max_role, y_offset=0):
-    """Connect CNC outputs cleanly into ANY BSDF (Principled, Metallic, Glossy, Diffuse, etc.)."""
+    """Non-destructively blend CNC outputs into ANY BSDF (Principled, Metallic, Glossy, etc.),
+    preserving pre-existing Normal, Roughness, Anisotropy, and Tangent upstream node trees!
+    """
     nodes = nt.nodes
     links = nt.links
     bx, by = bsdf.location.x, bsdf.location.y + y_offset
 
-    # 1. Normal
+    # 1. Normal (already chained upstream: Base Normal -> CNC Node Group -> normal_out)
     norm_sock = bsdf.inputs.get("Normal")
     if norm_sock is not None and normal_out is not None:
         for lk in list(norm_sock.links):
             links.remove(lk)
         links.new(normal_out, norm_sock)
 
-    # 2. Tangent
+    # 2. Tangent — if BSDF already had a custom Tangent input, hemisphere-aligned blend + normalize!
     tan_sock = bsdf.inputs.get("Tangent")
     if tan_sock is not None and tangent_out is not None:
+        orig_tan_from = tan_sock.links[0].from_socket if tan_sock.is_linked else None
         for lk in list(tan_sock.links):
             links.remove(lk)
-        links.new(tangent_out, tan_sock)
+        if orig_tan_from is not None and aniso_out is not None:
+            # Align hemispheres (T and -T are optically identical for anisotropy; prevents cancellation to 0!)
+            dot_t = _new_vec_math(nodes, "DOT_PRODUCT", (bx - 420, by - 520))
+            links.new(orig_tan_from, dot_t.inputs[0])
+            links.new(tangent_out, dot_t.inputs[1])
 
-    # 3. Roughness -> Base + Offset (clamped)
+            is_neg = _new_math(nodes, "LESS_THAN", (bx - 300, by - 520), val1=0.0)
+            links.new(dot_t.outputs["Value"], is_neg.inputs[0])
+
+            neg_orig = _new_vec_math(nodes, "SCALE", (bx - 420, by - 640))
+            neg_orig.inputs["Scale"].default_value = -1.0
+            links.new(orig_tan_from, neg_orig.inputs[0])
+
+            orig_align = _new_mix(nodes, "VECTOR", (bx - 240, by - 620))
+            fa, aa, ba, ra = _mix_sockets(orig_align)
+            links.new(is_neg.outputs[0], fa)
+            links.new(orig_tan_from, aa)
+            links.new(neg_orig.outputs["Vector"], ba)
+
+            tan_mix = _new_mix(nodes, "VECTOR", (bx - 160, by - 520))
+            tan_mix.label = "基础切线 + 刀路切线混合"
+            fm, am, bm, rm = _mix_sockets(tan_mix)
+            links.new(aniso_out, fm)
+            links.new(ra, am)
+            links.new(tangent_out, bm)
+
+            tan_norm = _new_vec_math(nodes, "NORMALIZE", (bx - 60, by - 520))
+            links.new(rm, tan_norm.inputs[0])
+            links.new(tan_norm.outputs["Vector"], tan_sock)
+        else:
+            links.new(tangent_out, tan_sock)
+
+    # 3. Roughness — signed hybrid blend:
+    #    clamp(orig_rough * clamp(1 + 1.8 * min(off, 0), 0.25, 1.0) + max(off, 0), 0, 1)
+    #    Preserves low-roughness map contrast without crushing to 0 while keeping crisp positive modulation!
     rough_sock = bsdf.inputs.get("Roughness")
     if rough_sock is not None and rough_off_out is not None:
         orig_rough_from = rough_sock.links[0].from_socket if rough_sock.is_linked else None
@@ -2148,22 +2223,41 @@ def _wire_bsdf_outputs(nt, bsdf, normal_out, rough_off_out, aniso_out, tangent_o
         for lk in list(rough_sock.links):
             links.remove(lk)
 
-        add_r = _new_math(nodes, "ADD", (bx - 180, by - 60), use_clamp=True)
-        add_r.label = "基础粗糙度 + 刀纹偏移"
-        add_r[NODE_TAG_PROP] = rough_add_role
         if orig_rough_from is not None:
-            links.new(orig_rough_from, add_r.inputs[0])
+            base_r_out = orig_rough_from
         else:
             val_r = nodes.new("ShaderNodeValue")
             val_r.label = "基础粗糙度"
             val_r.outputs[0].default_value = orig_rough_val
-            val_r.location = (bx - 380, by + 160)
+            val_r.location = (bx - 480, by + 120)
             val_r[NODE_TAG_PROP] = rough_base_role
-            links.new(val_r.outputs[0], add_r.inputs[0])
-        links.new(rough_off_out, add_r.inputs[1])
+            base_r_out = val_r.outputs[0]
+
+        neg_off = _new_math(nodes, "MINIMUM", (bx - 420, by - 40), val1=0.0)
+        links.new(rough_off_out, neg_off.inputs[0])
+        pos_off = _new_math(nodes, "MAXIMUM", (bx - 420, by - 160), val1=0.0)
+        links.new(rough_off_out, pos_off.inputs[0])
+
+        neg_mul = _new_math(nodes, "MULTIPLY", (bx - 300, by - 40), val1=1.8)
+        links.new(neg_off.outputs[0], neg_mul.inputs[0])
+        neg_fac0 = _new_math(nodes, "ADD", (bx - 220, by - 40), val1=1.0)
+        links.new(neg_mul.outputs[0], neg_fac0.inputs[0])
+        neg_fac = _new_math(nodes, "MAXIMUM", (bx - 220, by + 60), val1=0.25)
+        links.new(neg_fac0.outputs[0], neg_fac.inputs[0])
+
+        r_scaled = _new_math(nodes, "MULTIPLY", (bx - 140, by + 20))
+        links.new(base_r_out, r_scaled.inputs[0])
+        links.new(neg_fac.outputs[0], r_scaled.inputs[1])
+
+        add_r = _new_math(nodes, "ADD", (bx - 60, by - 60), use_clamp=True)
+        add_r.label = "基础粗糙度 + 刀纹叠加"
+        add_r[NODE_TAG_PROP] = rough_add_role
+        links.new(r_scaled.outputs[0], add_r.inputs[0])
+        links.new(pos_off.outputs[0], add_r.inputs[1])
         links.new(add_r.outputs[0], rough_sock)
 
     # 4. Anisotropic (Principled) OR Anisotropy (Metallic / Glossy)
+    #    Screen blend: 1 - (1 - orig) * (1 - cnc) -> preserves full variation of pre-linked maps without flat clipping!
     aniso_sock = _get_anisotropy_input(bsdf)
     if aniso_sock is not None and aniso_out is not None:
         orig_aniso_from = aniso_sock.links[0].from_socket if aniso_sock.is_linked else None
@@ -2171,19 +2265,62 @@ def _wire_bsdf_outputs(nt, bsdf, normal_out, rough_off_out, aniso_out, tangent_o
         for lk in list(aniso_sock.links):
             links.remove(lk)
 
-        max_a = _new_math(nodes, "MAXIMUM", (bx - 180, by - 240), use_clamp=True)
-        max_a.label = "保留各向异性"
-        max_a[NODE_TAG_PROP] = aniso_max_role
+        one_m_a = _new_math(nodes, "SUBTRACT", (bx - 340, by - 260), use_clamp=True, val0=1.0)
         if orig_aniso_from is not None:
-            links.new(orig_aniso_from, max_a.inputs[0])
+            links.new(orig_aniso_from, one_m_a.inputs[1])
         else:
-            max_a.inputs[0].default_value = orig_aniso_val
-        links.new(aniso_out, max_a.inputs[1])
-        links.new(max_a.outputs[0], aniso_sock)
+            one_m_a.inputs[1].default_value = orig_aniso_val
+
+        one_m_b = _new_math(nodes, "SUBTRACT", (bx - 340, by - 380), use_clamp=True, val0=1.0)
+        links.new(aniso_out, one_m_b.inputs[1])
+
+        prod_ab = _new_math(nodes, "MULTIPLY", (bx - 220, by - 320))
+        links.new(one_m_a.outputs[0], prod_ab.inputs[0])
+        links.new(one_m_b.outputs[0], prod_ab.inputs[1])
+
+        scr_a = _new_math(nodes, "SUBTRACT", (bx - 140, by - 320), use_clamp=True, val0=1.0)
+        links.new(prod_ab.outputs[0], scr_a.inputs[1])
+
+        cap_a = _new_math(nodes, "MINIMUM", (bx - 60, by - 320), use_clamp=True, val1=0.95)
+        cap_a.label = "各向异性滤色叠加"
+        cap_a[NODE_TAG_PROP] = aniso_max_role
+        links.new(scr_a.outputs[0], cap_a.inputs[0])
+        links.new(cap_a.outputs[0], aniso_sock)
+
+
+def _get_or_create_group_per_normal(nt, bsdf, ng, grp_name, grp_role, norm_socket_name, default_norm_out, extra_input_links, norm_cache, y_offset=0):
+    """Reuse one CNC node group for BSDFs sharing the same upstream Normal, or spawn an independent
+    group instance when a Mix/Add Shader combines BSDFs with different upstream Normal maps!
+    """
+    norm_sock = bsdf.inputs.get("Normal")
+    orig_norm_from = norm_sock.links[0].from_socket if (norm_sock and norm_sock.is_linked) else None
+    cache_key = orig_norm_from if orig_norm_from is not None else "__DEFAULT__"
+
+    if cache_key in norm_cache:
+        return norm_cache[cache_key]
+
+    nodes = nt.nodes
+    links = nt.links
+    bx, by = bsdf.location.x, bsdf.location.y + y_offset
+
+    grp = nodes.new("ShaderNodeGroup")
+    grp.node_tree = ng
+    grp.name = grp_name
+    grp.label = grp_name
+    grp.width = 250
+    grp.location = (bx - 620, by - 120)
+    grp[NODE_TAG_PROP] = grp_role
+
+    links.new(orig_norm_from if orig_norm_from is not None else default_norm_out, grp.inputs[norm_socket_name])
+    for src_sock, dst_name in extra_input_links:
+        links.new(src_sock, grp.inputs[dst_name])
+
+    norm_cache[cache_key] = grp
+    return grp
 
 
 def _inject_pocket_nodes(mat, obj, scene, df_image=None):
-    """Inject the `CNC 凹腔刀路法线` v2.1 network into ALL active BSDFs of mat."""
+    """Inject the `CNC 凹腔刀路法线` v2.2 network into ALL active BSDFs of mat (preserving per-BSDF Normal trees)."""
     nt = _ensure_material_node_tree(mat)
     nodes = nt.nodes
     links = nt.links
@@ -2191,21 +2328,17 @@ def _inject_pocket_nodes(mat, obj, scene, df_image=None):
     primary = bsdfs[0]
     bx, by = primary.location.x, primary.location.y
 
-    # Check if primary BSDF already has an upstream Normal link (e.g. Bevel node!)
-    norm_sock0 = primary.inputs.get("Normal")
-    orig_norm_from = norm_sock0.links[0].from_socket if (norm_sock0 and norm_sock0.is_linked) else None
-
     uv_df = nodes.new("ShaderNodeUVMap")
     uv_df.uv_map = UV_POCKET_DF
     uv_df.label = "凹腔距离场 UV"
-    uv_df.location = (bx - 1080, by - 100)
+    uv_df.location = (bx - 1180, by - 100)
     uv_df[NODE_TAG_PROP] = ROLE_POCKET_DF_UV
 
     tex_df = nodes.new("ShaderNodeTexImage")
     tex_df.label = "CNC 距离场贴图 (主)"
     tex_df.interpolation = "Cubic"
     tex_df.extension = "EXTEND"
-    tex_df.location = (bx - 820, by + 120)
+    tex_df.location = (bx - 920, by + 120)
     tex_df[NODE_TAG_PROP] = ROLE_POCKET_DF_IMG
     if df_image is None and obj is not None:
         img_name = obj.cnc_toolpath.pocket_df_image_name
@@ -2215,8 +2348,7 @@ def _inject_pocket_nodes(mat, obj, scene, df_image=None):
         tex_df.image = df_image
     links.new(uv_df.outputs["UV"], tex_df.inputs["Vector"])
 
-    # Right half of dual-half EXR (u + 0.5): Linear-filtered Steiner Theta, arc_clean, medial_strength, S0
-    uv_aux_add = _new_vec_math(nodes, "ADD", (bx - 1040, by - 260))
+    uv_aux_add = _new_vec_math(nodes, "ADD", (bx - 1140, by - 260))
     uv_aux_add.label = "辅助通道 UV (+0.5)"
     uv_aux_add.inputs[1].default_value = (0.5, 0.0, 0.0)
     uv_aux_add[NODE_TAG_PROP] = ROLE_POCKET_DF_UV_AUX
@@ -2226,7 +2358,7 @@ def _inject_pocket_nodes(mat, obj, scene, df_image=None):
     tex_df_aux.label = "CNC 距离场贴图 (弧长/遮罩)"
     tex_df_aux.interpolation = "Linear"
     tex_df_aux.extension = "EXTEND"
-    tex_df_aux.location = (bx - 820, by - 160)
+    tex_df_aux.location = (bx - 920, by - 160)
     tex_df_aux[NODE_TAG_PROP] = ROLE_POCKET_DF_IMG_AUX
     if df_image is not None:
         tex_df_aux.image = df_image
@@ -2235,40 +2367,34 @@ def _inject_pocket_nodes(mat, obj, scene, df_image=None):
     uv_local = nodes.new("ShaderNodeUVMap")
     uv_local.uv_map = UV_POCKET_LOCAL
     uv_local.label = "凹腔局部平面坐标"
-    uv_local.location = (bx - 820, by - 440)
+    uv_local.location = (bx - 920, by - 440)
     uv_local[NODE_TAG_PROP] = ROLE_POCKET_LOCAL_UV
 
     tan_local = nodes.new("ShaderNodeTangent")
     tan_local.direction_type = "UV_MAP"
     tan_local.uv_map = UV_POCKET_LOCAL
     tan_local.label = "凹腔局部平面切线"
-    tan_local.location = (bx - 820, by - 600)
+    tan_local.location = (bx - 920, by - 600)
     tan_local[NODE_TAG_PROP] = ROLE_POCKET_TANGENT
 
-    if orig_norm_from is None:
-        geom = nodes.new("ShaderNodeNewGeometry")
-        geom.location = (bx - 820, by + 340)
-        base_norm_out = geom.outputs["Normal"]
-    else:
-        base_norm_out = orig_norm_from
+    geom = nodes.new("ShaderNodeNewGeometry")
+    geom.location = (bx - 920, by + 340)
 
     ng = ensure_pocket_node_group()
-    grp = nodes.new("ShaderNodeGroup")
-    grp.node_tree = ng
-    grp.name = NG_POCKET_NAME
-    grp.label = NG_POCKET_NAME
-    grp.width = 250
-    grp.location = (bx - 500, by - 140)
-    grp[NODE_TAG_PROP] = ROLE_POCKET_GROUP
-
-    links.new(base_norm_out, grp.inputs["基础法线"])
-    links.new(tan_local.outputs["Tangent"], grp.inputs["平面U切线"])
-    links.new(tex_df.outputs["Color"], grp.inputs["距离场像素"])
-    links.new(tex_df_aux.outputs["Color"], grp.inputs["距离场辅助"])
-    links.new(tex_df_aux.outputs["Alpha"], grp.inputs["距离场弧长"])
-    links.new(uv_local.outputs["UV"], grp.inputs["局部平面坐标"])
-
+    extra_links = [
+        (tan_local.outputs["Tangent"], "平面U切线"),
+        (tex_df.outputs["Color"], "距离场像素"),
+        (tex_df_aux.outputs["Color"], "距离场辅助"),
+        (tex_df_aux.outputs["Alpha"], "距离场弧长"),
+        (uv_local.outputs["UV"], "局部平面坐标"),
+    ]
+    norm_cache = {}
     for idx, bsdf in enumerate(bsdfs):
+        grp = _get_or_create_group_per_normal(
+            nt, bsdf, ng, NG_POCKET_NAME, ROLE_POCKET_GROUP, "基础法线",
+            geom.outputs["Normal"], extra_links, norm_cache, y_offset=-idx * 40,
+        )
+        _apply_pocket_values_to_node(grp, obj, scene)
         _wire_bsdf_outputs(
             nt,
             bsdf,
@@ -2282,11 +2408,9 @@ def _inject_pocket_nodes(mat, obj, scene, df_image=None):
             y_offset=-idx * 40,
         )
 
-    _apply_pocket_values_to_node(grp, obj, scene)
-
 
 def _inject_sidewall_nodes(mat, obj):
-    """Inject the `CNC 侧壁竖纹法线` v2.1 node network into ALL active BSDFs of mat."""
+    """Inject the `CNC 侧壁竖纹法线` v2.2 node network into ALL active BSDFs (preserving per-BSDF Normal trees)."""
     nt = _ensure_material_node_tree(mat)
     nodes = nt.nodes
     links = nt.links
@@ -2294,46 +2418,37 @@ def _inject_sidewall_nodes(mat, obj):
     primary = bsdfs[0]
     bx, by = primary.location.x, primary.location.y
 
-    norm_sock0 = primary.inputs.get("Normal")
-    orig_norm_from = norm_sock0.links[0].from_socket if (norm_sock0 and norm_sock0.is_linked) else None
-
     uv_sw = nodes.new("ShaderNodeUVMap")
     uv_sw.uv_map = UV_SIDEWALL
     uv_sw.label = "侧壁竖纹专用坐标"
-    uv_sw.location = (bx - 840, by - 140)
+    uv_sw.location = (bx - 940, by - 140)
     uv_sw[NODE_TAG_PROP] = ROLE_SIDEWALL_UV
 
     tan_sw = nodes.new("ShaderNodeTangent")
     tan_sw.direction_type = "UV_MAP"
     tan_sw.uv_map = UV_SIDEWALL
     tan_sw.label = "侧壁刀轴方向切线"
-    tan_sw.location = (bx - 660, by - 480)
+    tan_sw.location = (bx - 940, by - 400)
     tan_sw[NODE_TAG_PROP] = ROLE_SIDEWALL_TANGENT
 
-    if orig_norm_from is None:
-        bev = nodes.new("ShaderNodeBevel")
-        bev.samples = 4
-        bev.inputs["Radius"].default_value = 0.0
-        bev.location = (bx - 420, by - 240)
-        bev[NODE_TAG_PROP] = ROLE_SIDEWALL_BEVEL
-        base_norm_out = bev.outputs["Normal"]
-    else:
-        base_norm_out = orig_norm_from
+    bev = nodes.new("ShaderNodeBevel")
+    bev.samples = 4
+    bev.inputs["Radius"].default_value = 0.0
+    bev.location = (bx - 940, by + 160)
+    bev[NODE_TAG_PROP] = ROLE_SIDEWALL_BEVEL
 
     ng = ensure_sidewall_node_group()
-    grp = nodes.new("ShaderNodeGroup")
-    grp.node_tree = ng
-    grp.name = NG_SIDEWALL_NAME
-    grp.label = NG_SIDEWALL_NAME
-    grp.width = 250
-    grp.location = (bx - 560, by + 60)
-    grp[NODE_TAG_PROP] = ROLE_SIDEWALL_GROUP
-
-    links.new(base_norm_out, grp.inputs["法线"])
-    links.new(uv_sw.outputs["UV"], grp.inputs["专用坐标"])
-    links.new(tan_sw.outputs["Tangent"], grp.inputs["刀轴切线"])
-
+    extra_links = [
+        (uv_sw.outputs["UV"], "专用坐标"),
+        (tan_sw.outputs["Tangent"], "刀轴切线"),
+    ]
+    norm_cache = {}
     for idx, bsdf in enumerate(bsdfs):
+        grp = _get_or_create_group_per_normal(
+            nt, bsdf, ng, NG_SIDEWALL_NAME, ROLE_SIDEWALL_GROUP, "法线",
+            bev.outputs["Normal"], extra_links, norm_cache, y_offset=-idx * 40,
+        )
+        _apply_sidewall_values_to_node(grp, obj)
         _wire_bsdf_outputs(
             nt,
             bsdf,
@@ -2347,11 +2462,9 @@ def _inject_sidewall_nodes(mat, obj):
             y_offset=-idx * 40,
         )
 
-    _apply_sidewall_values_to_node(grp, obj)
-
 
 def _inject_fillet_nodes(mat, obj):
-    """Inject the `CNC 圆角刀路法线` v2.2 node network into ALL active BSDFs of mat."""
+    """Inject the `CNC 圆角刀路法线` v2.2 node network into ALL active BSDFs (preserving per-BSDF Normal trees)."""
     nt = _ensure_material_node_tree(mat)
     nodes = nt.nodes
     links = nt.links
@@ -2359,43 +2472,34 @@ def _inject_fillet_nodes(mat, obj):
     primary = bsdfs[0]
     bx, by = primary.location.x, primary.location.y
 
-    norm_sock0 = primary.inputs.get("Normal")
-    orig_norm_from = norm_sock0.links[0].from_socket if (norm_sock0 and norm_sock0.is_linked) else None
-
     uv_fl = nodes.new("ShaderNodeUVMap")
     uv_fl.uv_map = UV_FILLET
     uv_fl.label = "圆角专用坐标"
-    uv_fl.location = (bx - 840, by - 140)
+    uv_fl.location = (bx - 940, by - 140)
     uv_fl[NODE_TAG_PROP] = ROLE_FILLET_UV
 
     tan_fl = nodes.new("ShaderNodeTangent")
     tan_fl.direction_type = "UV_MAP"
     tan_fl.uv_map = UV_FILLET
     tan_fl.label = "圆角走刀方向切线"
-    tan_fl.location = (bx - 840, by - 360)
+    tan_fl.location = (bx - 940, by - 360)
     tan_fl[NODE_TAG_PROP] = ROLE_FILLET_TANGENT
 
-    if orig_norm_from is None:
-        geom = nodes.new("ShaderNodeNewGeometry")
-        geom.location = (bx - 840, by + 160)
-        base_norm_out = geom.outputs["Normal"]
-    else:
-        base_norm_out = orig_norm_from
+    geom = nodes.new("ShaderNodeNewGeometry")
+    geom.location = (bx - 940, by + 160)
 
     ng = ensure_fillet_node_group()
-    grp = nodes.new("ShaderNodeGroup")
-    grp.node_tree = ng
-    grp.name = NG_FILLET_NAME
-    grp.label = NG_FILLET_NAME
-    grp.width = 250
-    grp.location = (bx - 520, by)
-    grp[NODE_TAG_PROP] = ROLE_FILLET_GROUP
-
-    links.new(base_norm_out, grp.inputs["基础法线"])
-    links.new(uv_fl.outputs["UV"], grp.inputs["专用坐标"])
-    links.new(tan_fl.outputs["Tangent"], grp.inputs["圆角切线"])
-
+    extra_links = [
+        (uv_fl.outputs["UV"], "专用坐标"),
+        (tan_fl.outputs["Tangent"], "圆角切线"),
+    ]
+    norm_cache = {}
     for idx, bsdf in enumerate(bsdfs):
+        grp = _get_or_create_group_per_normal(
+            nt, bsdf, ng, NG_FILLET_NAME, ROLE_FILLET_GROUP, "基础法线",
+            geom.outputs["Normal"], extra_links, norm_cache, y_offset=-idx * 40,
+        )
+        _apply_fillet_values_to_node(grp, obj)
         _wire_bsdf_outputs(
             nt,
             bsdf,
@@ -2409,11 +2513,9 @@ def _inject_fillet_nodes(mat, obj):
             y_offset=-idx * 40,
         )
 
-    _apply_fillet_values_to_node(grp, obj)
-
 
 def _inject_chamfer_nodes(mat, obj):
-    """Inject the `CNC 倒角刀路法线` v2.2 node network into ALL active BSDFs of mat."""
+    """Inject the `CNC 倒角刀路法线` v2.2 node network into ALL active BSDFs (preserving per-BSDF Normal trees)."""
     nt = _ensure_material_node_tree(mat)
     nodes = nt.nodes
     links = nt.links
@@ -2421,43 +2523,34 @@ def _inject_chamfer_nodes(mat, obj):
     primary = bsdfs[0]
     bx, by = primary.location.x, primary.location.y
 
-    norm_sock0 = primary.inputs.get("Normal")
-    orig_norm_from = norm_sock0.links[0].from_socket if (norm_sock0 and norm_sock0.is_linked) else None
-
     uv_ch = nodes.new("ShaderNodeUVMap")
     uv_ch.uv_map = UV_CHAMFER
     uv_ch.label = "倒角专用坐标"
-    uv_ch.location = (bx - 840, by - 140)
+    uv_ch.location = (bx - 940, by - 140)
     uv_ch[NODE_TAG_PROP] = ROLE_CHAMFER_UV
 
     tan_ch = nodes.new("ShaderNodeTangent")
     tan_ch.direction_type = "UV_MAP"
     tan_ch.uv_map = UV_CHAMFER
     tan_ch.label = "倒角走刀方向切线"
-    tan_ch.location = (bx - 840, by - 360)
+    tan_ch.location = (bx - 940, by - 360)
     tan_ch[NODE_TAG_PROP] = ROLE_CHAMFER_TANGENT
 
-    if orig_norm_from is None:
-        geom = nodes.new("ShaderNodeNewGeometry")
-        geom.location = (bx - 840, by + 160)
-        base_norm_out = geom.outputs["Normal"]
-    else:
-        base_norm_out = orig_norm_from
+    geom = nodes.new("ShaderNodeNewGeometry")
+    geom.location = (bx - 940, by + 160)
 
     ng = ensure_chamfer_node_group()
-    grp = nodes.new("ShaderNodeGroup")
-    grp.node_tree = ng
-    grp.name = NG_CHAMFER_NAME
-    grp.label = NG_CHAMFER_NAME
-    grp.width = 250
-    grp.location = (bx - 520, by)
-    grp[NODE_TAG_PROP] = ROLE_CHAMFER_GROUP
-
-    links.new(base_norm_out, grp.inputs["基础法线"])
-    links.new(uv_ch.outputs["UV"], grp.inputs["专用坐标"])
-    links.new(tan_ch.outputs["Tangent"], grp.inputs["倒角切线"])
-
+    extra_links = [
+        (uv_ch.outputs["UV"], "专用坐标"),
+        (tan_ch.outputs["Tangent"], "倒角切线"),
+    ]
+    norm_cache = {}
     for idx, bsdf in enumerate(bsdfs):
+        grp = _get_or_create_group_per_normal(
+            nt, bsdf, ng, NG_CHAMFER_NAME, ROLE_CHAMFER_GROUP, "基础法线",
+            geom.outputs["Normal"], extra_links, norm_cache, y_offset=-idx * 40,
+        )
+        _apply_chamfer_values_to_node(grp, obj)
         _wire_bsdf_outputs(
             nt,
             bsdf,
@@ -2470,8 +2563,6 @@ def _inject_chamfer_nodes(mat, obj):
             aniso_max_role=ROLE_CHAMFER_ANISO_MAX,
             y_offset=-idx * 40,
         )
-
-    _apply_chamfer_values_to_node(grp, obj)
 
 
 def _set_input_if_exists(node, name, val):
@@ -2647,23 +2738,24 @@ def update_pocket_material_image(obj, df_image, scene):
         nt = _ensure_material_node_tree(m)
         tex = _find_tagged_node(nt, ROLE_POCKET_DF_IMG)
         tex_aux = _find_tagged_node(nt, ROLE_POCKET_DF_IMG_AUX)
-        grp = _find_tagged_node(nt, ROLE_POCKET_GROUP)
+        grps = _find_all_tagged_nodes(nt, ROLE_POCKET_GROUP)
         tan = _find_tagged_node(nt, ROLE_POCKET_TANGENT)
-        has_aux_link = (
-            grp is not None
-            and grp.inputs.get("距离场辅助") is not None
-            and grp.inputs["距离场辅助"].is_linked
-            and grp.inputs.get("距离场弧长") is not None
-            and grp.inputs["距离场弧长"].is_linked
+        has_aux_link = bool(grps) and all(
+            g.inputs.get("距离场辅助") is not None
+            and g.inputs["距离场辅助"].is_linked
+            and g.inputs.get("距离场弧长") is not None
+            and g.inputs["距离场弧长"].is_linked
+            for g in grps
         )
-        if tex is None or tex_aux is None or grp is None or tan is None or not has_aux_link:
+        if tex is None or tex_aux is None or not grps or tan is None or not has_aux_link:
             sync_derived_material(m, obj, scene, df_image=df_image)
         else:
             if df_image is not None:
                 df_image.alpha_mode = "CHANNEL_PACKED"
                 tex.image = df_image
                 tex_aux.image = df_image
-            _apply_pocket_values_to_node(grp, obj, scene)
+            for g in grps:
+                _apply_pocket_values_to_node(g, obj, scene)
 
 
 def push_scene_pocket_params(scene):
@@ -2677,8 +2769,7 @@ def push_scene_pocket_params(scene):
             if not is_pocket_material(m):
                 continue
             nt = _ensure_material_node_tree(m)
-            grp = _find_tagged_node(nt, ROLE_POCKET_GROUP)
-            if grp is not None:
+            for grp in _find_all_tagged_nodes(nt, ROLE_POCKET_GROUP):
                 _apply_pocket_values_to_node(grp, obj, scene)
 
 
@@ -2690,8 +2781,7 @@ def push_object_pocket_params(obj, scene):
         if not is_pocket_material(m):
             continue
         nt = _ensure_material_node_tree(m)
-        grp = _find_tagged_node(nt, ROLE_POCKET_GROUP)
-        if grp is not None:
+        for grp in _find_all_tagged_nodes(nt, ROLE_POCKET_GROUP):
             _apply_pocket_values_to_node(grp, obj, scene)
 
 
@@ -2703,8 +2793,7 @@ def push_object_sidewall_params(obj):
         if not is_sidewall_material(m):
             continue
         nt = _ensure_material_node_tree(m)
-        grp = _find_tagged_node(nt, ROLE_SIDEWALL_GROUP)
-        if grp is not None:
+        for grp in _find_all_tagged_nodes(nt, ROLE_SIDEWALL_GROUP):
             _apply_sidewall_values_to_node(grp, obj)
 
 
@@ -2716,8 +2805,7 @@ def push_object_fillet_params(obj):
         if not is_fillet_material(m):
             continue
         nt = _ensure_material_node_tree(m)
-        grp = _find_tagged_node(nt, ROLE_FILLET_GROUP)
-        if grp is not None:
+        for grp in _find_all_tagged_nodes(nt, ROLE_FILLET_GROUP):
             _apply_fillet_values_to_node(grp, obj)
 
 
@@ -2729,6 +2817,5 @@ def push_object_chamfer_params(obj):
         if not is_chamfer_material(m):
             continue
         nt = _ensure_material_node_tree(m)
-        grp = _find_tagged_node(nt, ROLE_CHAMFER_GROUP)
-        if grp is not None:
+        for grp in _find_all_tagged_nodes(nt, ROLE_CHAMFER_GROUP):
             _apply_chamfer_values_to_node(grp, obj)
