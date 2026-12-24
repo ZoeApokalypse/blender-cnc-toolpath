@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Built-in CNC machining presets and persistent custom user preset storage (JSON)."""
+"""Built-in CNC machining presets and persistent per-object custom preset storage (JSON)."""
 
 import json
 import os
@@ -22,8 +22,39 @@ USER_PREFIX = "USER::"
 # Module-level cache required by Blender's dynamic EnumProperty items callback to avoid GC of strings
 _PRESET_ITEMS_CACHE = []
 
-# Scene & Object fields captured when saving/applying a preset
-SCENE_PRESET_FIELDS = (
+# Mapping between Pocket field names and Flat field names (so built-in planar presets target whichever tab is active!)
+POCKET_TO_FLAT_FIELD = {
+    "pocket_mode": "flat_mode",
+    "parallel_angle": "flat_parallel_angle",
+    "spiral_offset_x": "flat_spiral_offset_x",
+    "spiral_offset_y": "flat_spiral_offset_y",
+    "cutter_diameter_mm": "flat_cutter_diameter_mm",
+    "feed_pitch_mm": "flat_feed_pitch_mm",
+    "trailing_crosshatch": "flat_trailing_crosshatch",
+    "group_resolution": "flat_group_resolution",
+    "corner_smooth_mm": "flat_corner_smooth_mm",
+    "stepover_mm": "flat_stepover_mm",
+    "scallop_height_um": "flat_scallop_height_um",
+    "normal_strength": "flat_normal_strength",
+    "cutter_bluntness": "flat_cutter_bluntness",
+    "realism": "flat_realism",
+    "pocket_anisotropy": "flat_anisotropy",
+    "feed_arc_strength": "flat_feed_arc_strength",
+    "feed_per_tooth_mm": "flat_feed_per_tooth_mm",
+    "junction_mark_strength": "flat_junction_mark_strength",
+}
+
+OBJECT_PRESET_FIELDS = (
+    # Pocket (18)
+    "pocket_mode",
+    "parallel_angle",
+    "spiral_offset_x",
+    "spiral_offset_y",
+    "cutter_diameter_mm",
+    "feed_pitch_mm",
+    "trailing_crosshatch",
+    "group_resolution",
+    "corner_smooth_mm",
     "stepover_mm",
     "scallop_height_um",
     "normal_strength",
@@ -33,17 +64,26 @@ SCENE_PRESET_FIELDS = (
     "feed_arc_strength",
     "feed_per_tooth_mm",
     "junction_mark_strength",
-    "corner_smooth_mm",
-)
-
-OBJECT_PRESET_FIELDS = (
-    "pocket_mode",
-    "parallel_angle",
-    "spiral_offset_x",
-    "spiral_offset_y",
-    "cutter_diameter_mm",
-    "feed_pitch_mm",
-    "trailing_crosshatch",
+    # Flat (18)
+    "flat_mode",
+    "flat_parallel_angle",
+    "flat_spiral_offset_x",
+    "flat_spiral_offset_y",
+    "flat_cutter_diameter_mm",
+    "flat_feed_pitch_mm",
+    "flat_trailing_crosshatch",
+    "flat_group_resolution",
+    "flat_corner_smooth_mm",
+    "flat_stepover_mm",
+    "flat_scallop_height_um",
+    "flat_normal_strength",
+    "flat_cutter_bluntness",
+    "flat_realism",
+    "flat_anisotropy",
+    "flat_feed_arc_strength",
+    "flat_feed_per_tooth_mm",
+    "flat_junction_mark_strength",
+    # Sidewall (9)
     "macro_band_width_mm",
     "facet_deflection_deg",
     "fine_flute_spacing_mm",
@@ -53,6 +93,7 @@ OBJECT_PRESET_FIELDS = (
     "stepdown_mm",
     "stepdown_strength",
     "flute_helix_deg",
+    # Fillet (9)
     "fillet_mode",
     "fillet_swap_uv",
     "fillet_stepover_mm",
@@ -62,6 +103,7 @@ OBJECT_PRESET_FIELDS = (
     "fillet_feed_pitch_mm",
     "fillet_normal_strength",
     "fillet_anisotropy",
+    # Chamfer (9)
     "chamfer_mode",
     "chamfer_flip_angle",
     "chamfer_stepover_mm",
@@ -78,7 +120,8 @@ BUILTIN_PRESETS = [
         "id": "FINISH_ENDMILL",
         "name": "Precision Flat Endmill (Ra 1.6)",
         "description": "Standard aluminum pocket contour finishing with fine cycloidal arcs and tangential anisotropy",
-        "scene": {
+        "planar": {
+            "pocket_mode": POCKET_MODE_CONTOUR,
             "stepover_mm": 1.25,
             "scallop_height_um": 55.0,
             "normal_strength": 1.00,
@@ -91,7 +134,6 @@ BUILTIN_PRESETS = [
             "corner_smooth_mm": 0.40,
         },
         "object": {
-            "pocket_mode": POCKET_MODE_CONTOUR,
             "macro_band_width_mm": 3.00,
             "facet_deflection_deg": 2.20,
             "fine_flute_spacing_mm": 0.12,
@@ -121,7 +163,8 @@ BUILTIN_PRESETS = [
         "id": "HSM_MIRROR",
         "name": "High-Speed Mirror Finish (Ra 0.8)",
         "description": "Tight stepover, ultra-low cusp height, and bright high-speed milled anisotropy",
-        "scene": {
+        "planar": {
+            "pocket_mode": POCKET_MODE_CONTOUR,
             "stepover_mm": 0.65,
             "scallop_height_um": 18.0,
             "normal_strength": 0.85,
@@ -134,7 +177,6 @@ BUILTIN_PRESETS = [
             "corner_smooth_mm": 0.60,
         },
         "object": {
-            "pocket_mode": POCKET_MODE_CONTOUR,
             "macro_band_width_mm": 4.50,
             "facet_deflection_deg": 1.20,
             "fine_flute_spacing_mm": 0.08,
@@ -164,7 +206,11 @@ BUILTIN_PRESETS = [
         "id": "FACE_MILL",
         "name": "Face Mill Crosshatch (Fly Cutter)",
         "description": "Wide face-mill sweeping arcs with trailing-edge crosshatch overlap",
-        "scene": {
+        "planar": {
+            "pocket_mode": POCKET_MODE_FACE_MILL,
+            "cutter_diameter_mm": 28.0,
+            "feed_pitch_mm": 0.42,
+            "trailing_crosshatch": 0.45,
             "stepover_mm": 1.50,
             "scallop_height_um": 42.0,
             "normal_strength": 1.00,
@@ -175,18 +221,15 @@ BUILTIN_PRESETS = [
             "feed_per_tooth_mm": 0.25,
             "junction_mark_strength": 0.00,
         },
-        "object": {
-            "pocket_mode": POCKET_MODE_FACE_MILL,
-            "cutter_diameter_mm": 28.0,
-            "feed_pitch_mm": 0.42,
-            "trailing_crosshatch": 0.45,
-        },
+        "object": {},
     },
     {
         "id": "TROCHOIDAL_ROUGH",
         "name": "Trochoidal HSM Clearing",
         "description": "Dynamic high-speed crescent clearing passes with orthogonal flute arcs",
-        "scene": {
+        "planar": {
+            "pocket_mode": POCKET_MODE_TROCHOIDAL,
+            "cutter_diameter_mm": 12.0,
             "stepover_mm": 1.40,
             "scallop_height_um": 95.0,
             "normal_strength": 1.15,
@@ -197,16 +240,14 @@ BUILTIN_PRESETS = [
             "feed_per_tooth_mm": 0.28,
             "junction_mark_strength": 0.00,
         },
-        "object": {
-            "pocket_mode": POCKET_MODE_TROCHOIDAL,
-            "cutter_diameter_mm": 12.0,
-        },
+        "object": {},
     },
     {
         "id": "ROUGH_HEAVY",
         "name": "Heavy Roughing (Ra 6.3)",
         "description": "Wide stepover, pronounced ridges, helical chatter, and clear Z-stepdown lines",
-        "scene": {
+        "planar": {
+            "pocket_mode": POCKET_MODE_CONTOUR,
             "stepover_mm": 2.40,
             "scallop_height_um": 145.0,
             "normal_strength": 1.25,
@@ -219,7 +260,6 @@ BUILTIN_PRESETS = [
             "corner_smooth_mm": 0.0,
         },
         "object": {
-            "pocket_mode": POCKET_MODE_CONTOUR,
             "macro_band_width_mm": 2.20,
             "facet_deflection_deg": 3.40,
             "fine_flute_spacing_mm": 0.22,
@@ -248,7 +288,7 @@ BUILTIN_PRESETS = [
         "id": "SIDEWALL_DEEP",
         "name": "Deep-Pocket Sidewall & Z-Steps",
         "description": "Crisp vertical cutter facets paired with axial multi-depth Z-level witness lines",
-        "scene": {},
+        "planar": {},
         "object": {
             "macro_band_width_mm": 2.80,
             "facet_deflection_deg": 2.80,
@@ -265,7 +305,7 @@ BUILTIN_PRESETS = [
         "id": "BALLNOSE_FILLET",
         "name": "Ball-Nose 3D Fillet & Chamfer",
         "description": "Distinct 0.25 mm ball-nose scallop cusps on fillets and crisp helical bevel marks",
-        "scene": {},
+        "planar": {},
         "object": {
             "fillet_mode": FILLET_MODE_BALL_NOSE,
             "fillet_stepover_mm": 0.25,
@@ -305,7 +345,6 @@ def _get_presets_filepath():
 
 
 def load_custom_presets():
-    """Load list of custom preset dicts from JSON file (returns [] if none)."""
     path = _get_presets_filepath()
     if not os.path.isfile(path):
         return []
@@ -336,9 +375,7 @@ def _slugify(name):
 
 
 def capture_current_preset(scene, obj, preset_name):
-    """Capture current scene + active object CNC parameters into a custom preset dict."""
-    sp = scene.cnc_toolpath
-    scene_data = {k: getattr(sp, k) for k in SCENE_PRESET_FIELDS if hasattr(sp, k)}
+    """Capture all 5 per-object CNC surface settings from active object into a custom preset dict."""
     obj_data = {}
     if obj is not None and obj.type == "MESH" and hasattr(obj, "cnc_toolpath"):
         op = obj.cnc_toolpath
@@ -349,13 +386,11 @@ def capture_current_preset(scene, obj, preset_name):
         "id": f"{USER_PREFIX}{slug}",
         "name": preset_name.strip(),
         "description": f"Custom user preset: {preset_name.strip()}",
-        "scene": scene_data,
         "object": obj_data,
     }
 
 
 def save_custom_preset(scene, obj, preset_name):
-    """Save or overwrite a custom preset by name; returns its preset_id."""
     entry = capture_current_preset(scene, obj, preset_name)
     presets = load_custom_presets()
     replaced = False
@@ -372,7 +407,6 @@ def save_custom_preset(scene, obj, preset_name):
 
 
 def delete_custom_preset(preset_id):
-    """Delete a saved custom preset by id; returns True if deleted."""
     if not is_custom_preset(preset_id):
         return False
     presets = load_custom_presets()
@@ -393,8 +427,46 @@ def find_preset_by_id(preset_id):
     return None
 
 
+def apply_preset_to_object(preset, obj, target_planar="POCKET"):
+    """Apply a built-in or custom preset dict onto obj.cnc_toolpath.
+
+    For built-in presets, `planar` settings map to `flat_*` when `target_planar == "FLAT"`,
+    or `pocket_*` otherwise. Custom presets restore all 5 surface types directly (plus legacy v2.2 `scene` keys).
+    """
+    if preset is None or obj is None or obj.type != "MESH" or not hasattr(obj, "cnc_toolpath"):
+        return False
+    op = obj.cnc_toolpath
+
+    # 1. Backwards compatibility for v2.2 custom presets that stored pocket fields under "scene"
+    for k, v in preset.get("scene", {}).items():
+        if hasattr(op, k):
+            try:
+                setattr(op, k, v)
+            except Exception:
+                pass
+
+    # 2. Built-in planar block -> routed to active planar tab (POCKET or FLAT)
+    planar_dict = preset.get("planar", {})
+    for k, v in planar_dict.items():
+        dst_key = POCKET_TO_FLAT_FIELD.get(k, k) if target_planar == "FLAT" else k
+        if hasattr(op, dst_key):
+            try:
+                setattr(op, dst_key, v)
+            except Exception:
+                pass
+
+    # 3. Direct object fields (sidewall, fillet, chamfer, and full 5-type custom presets)
+    for k, v in preset.get("object", {}).items():
+        if hasattr(op, k):
+            try:
+                setattr(op, k, v)
+            except Exception:
+                pass
+
+    return True
+
+
 def get_preset_enum_items(self, context):
-    """Dynamic EnumProperty callback combining built-in and custom user presets."""
     global _PRESET_ITEMS_CACHE
     items = []
     for p in BUILTIN_PRESETS:

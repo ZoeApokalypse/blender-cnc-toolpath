@@ -12,10 +12,13 @@ import numpy as np
 from mathutils import Vector
 
 from .constants import (
+    FLAT_MAT_SUFFIX,
     MAX_ATLAS_DIM,
     MIN_TILE_DIM,
     POCKET_MAT_SUFFIX,
     PROP_MAT_KIND,
+    UV_FLAT_DF,
+    UV_FLAT_LOCAL,
     UV_POCKET_DF,
     UV_POCKET_LOCAL,
 )
@@ -25,8 +28,9 @@ def is_pocket_material(mat):
     """Return True if material is a CNC pocket toolpath material."""
     if mat is None:
         return False
-    if mat.get(PROP_MAT_KIND) == "POCKET":
-        return True
+    kind = mat.get(PROP_MAT_KIND)
+    if kind is not None:
+        return kind == "POCKET"
     return mat.name.endswith(POCKET_MAT_SUFFIX) or (POCKET_MAT_SUFFIX + ".") in mat.name
 
 
@@ -35,6 +39,25 @@ def get_pocket_material_indices(obj):
     indices = set()
     for idx, slot in enumerate(obj.material_slots):
         if is_pocket_material(slot.material):
+            indices.add(idx)
+    return indices
+
+
+def is_flat_material(mat):
+    """Return True if material is a CNC flat-face toolpath material."""
+    if mat is None:
+        return False
+    kind = mat.get(PROP_MAT_KIND)
+    if kind is not None:
+        return kind == "FLAT"
+    return mat.name.endswith(FLAT_MAT_SUFFIX) or (FLAT_MAT_SUFFIX + ".") in mat.name
+
+
+def get_flat_material_indices(obj):
+    """Return set of material slot indices on obj that are flat-face materials."""
+    indices = set()
+    for idx, slot in enumerate(obj.material_slots):
+        if is_flat_material(slot.material):
             indices.add(idx)
     return indices
 
@@ -947,39 +970,53 @@ def _save_float_exr_image(img, filepath):
         return False
 
 
-def bake_object_pocket_distance_field(obj, scene):
-    """Bake 2D signed Euclidean distance field & pocket UVs for all `_刀路` faces on obj.
+def bake_object_planar_distance_field(obj, scene, kind="POCKET"):
+    """Bake 2D signed Euclidean distance field & planar UVs for either `_刀路` (POCKET) or `_平面` (FLAT).
 
+    Reads resolution & corner smoothing strictly from `obj.cnc_toolpath` (per-object scoped).
     Returns dict with keys: ok, face_count, group_count, image, message.
     """
     if obj is None or obj.type != "MESH":
-        return {"ok": False, "face_count": 0, "group_count": 0, "image": None, "message": "非网格物体"}
+        return {"ok": False, "face_count": 0, "group_count": 0, "image": None, "message": "Non-mesh object"}
 
-    pocket_slots = get_pocket_material_indices(obj)
+    is_flat = (kind == "FLAT")
+    target_slots = get_flat_material_indices(obj) if is_flat else get_pocket_material_indices(obj)
+    uv_df_name = UV_FLAT_DF if is_flat else UV_POCKET_DF
+    uv_local_name = UV_FLAT_LOCAL if is_flat else UV_POCKET_LOCAL
+    img_prefix = "CNC_FLAT_DF_" if is_flat else "CNC_DF_"
+    file_suffix = "_cnc_flat_df.exr" if is_flat else "_cnc_df.exr"
+
     mesh = obj.data
     scale_xyz = _safe_scale(obj)
+    op = obj.cnc_toolpath
 
     bm = bmesh.new()
     bm.from_mesh(mesh)
     bm.faces.ensure_lookup_table()
 
-    pocket_faces = [f.index for f in bm.faces if f.material_index in pocket_slots]
-    if not pocket_faces:
+    target_faces = [f.index for f in bm.faces if f.material_index in target_slots]
+    if not target_faces:
         bm.free()
-        obj.cnc_toolpath.pocket_face_count = 0
-        obj.cnc_toolpath.pocket_group_count = 0
-        obj.cnc_toolpath.pocket_df_valid = False
-        return {"ok": True, "face_count": 0, "group_count": 0, "image": None, "message": "无凹腔刀路面"}
+        if is_flat:
+            op.flat_face_count = 0
+            op.flat_group_count = 0
+            op.flat_df_valid = False
+        else:
+            op.pocket_face_count = 0
+            op.pocket_group_count = 0
+            op.pocket_df_valid = False
+        return {"ok": True, "face_count": 0, "group_count": 0, "image": None, "message": "No planar faces"}
 
     # Cluster into planar groups
-    raw_groups = _cluster_planar_faces(bm, pocket_faces, scale_xyz)
+    raw_groups = _cluster_planar_faces(bm, target_faces, scale_xyz)
     groups = [
         _extract_group_2d_data(bm, f_indices, u_ax, v_ax, scale_xyz)
         for (f_indices, u_ax, v_ax, _n_ax) in raw_groups
     ]
 
-    # Determine pixel sizes per group proportional to physical span
-    group_res = int(scene.cnc_toolpath.group_resolution)
+    # Per-object resolution & HSM corner smoothing
+    group_res = int(op.flat_group_resolution if is_flat else op.group_resolution)
+    corner_smooth_mm = float(op.flat_corner_smooth_mm if is_flat else op.corner_smooth_mm)
     max_span_mm = max(
         max(g["max_x"] - g["min_x"], g["max_y"] - g["min_y"], 1e-3)
         for g in groups
@@ -989,13 +1026,11 @@ def bake_object_pocket_distance_field(obj, scene):
 
     # First pass tile sizes
     tile_sizes = []
-    group_scales = []
     for g in groups:
         span_x = max(g["max_x"] - g["min_x"], 1e-3)
         span_y = max(g["max_y"] - g["min_y"], 1e-3)
         w = int(math.ceil(span_x / base_mm_per_px)) + 2 * margin_px
         h = int(math.ceil(span_y / base_mm_per_px)) + 2 * margin_px
-        # Ensure minimum clarity for tiny pockets
         if max(w, h) < MIN_TILE_DIM:
             scale_up = MIN_TILE_DIM / max(w, h, 1)
             w = max(32, int(math.ceil(w * scale_up)))
@@ -1023,12 +1058,12 @@ def bake_object_pocket_distance_field(obj, scene):
     atlas[:, atlas_w:, 1] = 1.0
 
     # Ensure UV layers exist without altering user's active UV layer
-    uv_df_layer = bm.loops.layers.uv.get(UV_POCKET_DF)
+    uv_df_layer = bm.loops.layers.uv.get(uv_df_name)
     if uv_df_layer is None:
-        uv_df_layer = bm.loops.layers.uv.new(UV_POCKET_DF)
-    uv_local_layer = bm.loops.layers.uv.get(UV_POCKET_LOCAL)
+        uv_df_layer = bm.loops.layers.uv.new(uv_df_name)
+    uv_local_layer = bm.loops.layers.uv.get(uv_local_name)
     if uv_local_layer is None:
-        uv_local_layer = bm.loops.layers.uv.new(UV_POCKET_LOCAL)
+        uv_local_layer = bm.loops.layers.uv.new(uv_local_name)
 
     # Bake each planar group into its dual-half atlas tiles and assign UVs (left half u in [0, 0.5])
     for g, (ox, oy, tw, th) in zip(groups, placements):
@@ -1038,7 +1073,6 @@ def bake_object_pocket_distance_field(obj, scene):
         avail_h = max(th - 2 * margin_px, 4)
         mm_per_px = max(span_x / avail_w, span_y / avail_h)
 
-        # Center group inside tile
         used_px_w = span_x / mm_per_px
         used_px_h = span_y / mm_per_px
         pad_x = 0.5 * (tw - used_px_w)
@@ -1063,14 +1097,12 @@ def bake_object_pocket_distance_field(obj, scene):
             for (p0, p1, p2) in g["tris_2d"]
         ]
 
-        corner_smooth_mm = float(getattr(scene.cnc_toolpath, "corner_smooth_mm", 0.0))
         tile_main, tile_aux = _compute_tile_sdf(
             segs_px, tris_px, tw, th, mm_per_px, corner_smooth_mm=corner_smooth_mm
         )
         atlas[oy:oy + th, ox:ox + tw, :] = tile_main
         atlas[oy:oy + th, atlas_w + ox:atlas_w + ox + tw, :] = tile_aux
 
-        # Assign UVs to every face loop in this group (left half u in [0, 0.5])
         u_ax = g["u_axis"]
         v_ax = g["v_axis"]
         cx_mm = g["cx_mm"]
@@ -1088,7 +1120,6 @@ def bake_object_pocket_distance_field(obj, scene):
                 loop[uv_df_layer].uv = ((ox + tx) * inv_aw, (oy + ty) * inv_ah)
                 loop[uv_local_layer].uv = (xmm - cx_mm, ymm - cy_mm)
 
-    # Preserve active/render UV indices while writing mesh back
     prev_active_uv_name = mesh.uv_layers.active.name if mesh.uv_layers.active else None
     prev_render_uv_name = next((u.name for u in mesh.uv_layers if u.active_render), None)
 
@@ -1101,13 +1132,11 @@ def bake_object_pocket_distance_field(obj, scene):
     if prev_render_uv_name and prev_render_uv_name in mesh.uv_layers:
         mesh.uv_layers[prev_render_uv_name].active_render = True
 
-    # Create or replace 32-bit float Blender Image
-    img_name = f"CNC_DF_{obj.name}"
+    img_name = f"{img_prefix}{obj.name}"
     existing = bpy.data.images.get(img_name)
     if existing is not None and (
         existing.size[0] != atlas_w_full or existing.size[1] != atlas_h or not existing.is_float
     ):
-        # Replace cleanly if dimensions changed
         bpy.data.images.remove(existing, do_unlink=True)
         existing = None
 
@@ -1125,13 +1154,11 @@ def bake_object_pocket_distance_field(obj, scene):
 
     img.colorspace_settings.name = "Non-Color"
     img.alpha_mode = "CHANNEL_PACKED"
-    # Fast C-level copy via foreach_set on flat float32 array
     img.pixels.foreach_set(atlas.ravel())
     img.update()
 
-    # Save to cache dir as lossless 32-bit float EXR so it persists cleanly
     cache_dir = _resolve_cache_dir(scene)
-    exr_path = os.path.join(cache_dir, f"{_sanitize_filename(obj.name)}_cnc_df.exr")
+    exr_path = os.path.join(cache_dir, f"{_sanitize_filename(obj.name)}{file_suffix}")
     saved = _save_float_exr_image(img, exr_path)
     if saved:
         img.source = "FILE"
@@ -1145,18 +1172,30 @@ def bake_object_pocket_distance_field(obj, scene):
         except Exception:
             pass
 
-    # Update object status metadata
-    props = obj.cnc_toolpath
-    props.pocket_face_count = len(pocket_faces)
-    props.pocket_group_count = len(groups)
-    props.pocket_df_valid = True
-    props.pocket_df_image_name = img.name
+    if is_flat:
+        op.flat_face_count = len(target_faces)
+        op.flat_group_count = len(groups)
+        op.flat_df_valid = True
+        op.flat_df_image_name = img.name
+    else:
+        op.pocket_face_count = len(target_faces)
+        op.pocket_group_count = len(groups)
+        op.pocket_df_valid = True
+        op.pocket_df_image_name = img.name
 
     return {
         "ok": True,
-        "face_count": len(pocket_faces),
+        "face_count": len(target_faces),
         "group_count": len(groups),
         "image": img,
         "atlas_size": (atlas_w, atlas_h),
-        "message": f"已生成距离场 ({len(pocket_faces)} 面 · {len(groups)} 组 · {atlas_w}x{atlas_h})",
+        "message": f"{len(target_faces)} faces / {len(groups)} groups ({atlas_w}x{atlas_h})",
     }
+
+
+def bake_object_pocket_distance_field(obj, scene):
+    return bake_object_planar_distance_field(obj, scene, kind="POCKET")
+
+
+def bake_object_flat_distance_field(obj, scene):
+    return bake_object_planar_distance_field(obj, scene, kind="FLAT")

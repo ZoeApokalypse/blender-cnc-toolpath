@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Operators for CNC Toolpath v2.2: 4-surface assignment, smart selection, custom presets, and universal sync."""
+"""Operators for CNC Toolpath v2.3: 5-surface per-object assignment, smart selection, custom presets, and universal sync."""
 
 import math
 from collections import deque
@@ -13,24 +13,24 @@ from .constants import ADDON_VERSION, SIDEWALL_AXIS_VECTORS
 from .geometry_chamfer import (
     build_object_chamfer_uvs,
     get_chamfer_material_indices,
-    is_chamfer_material,
 )
 from .geometry_fillet import (
     build_object_fillet_uvs,
     get_fillet_material_indices,
-    is_fillet_material,
 )
 from .geometry_pocket import (
+    bake_object_flat_distance_field,
     bake_object_pocket_distance_field,
+    get_flat_material_indices,
     get_pocket_material_indices,
-    is_pocket_material,
+    is_flat_material,
 )
 from .geometry_sidewall import (
     build_object_sidewall_uvs,
     get_sidewall_material_indices,
-    is_sidewall_material,
 )
 from .presets import (
+    apply_preset_to_object,
     delete_custom_preset,
     find_preset_by_id,
     is_custom_preset,
@@ -45,12 +45,14 @@ from .shaders import (
     get_base_material,
     get_or_create_derived_material,
     is_any_cnc_material,
+    push_all_object_params,
     push_object_chamfer_params,
     push_object_fillet_params,
+    push_object_flat_params,
     push_object_pocket_params,
     push_object_sidewall_params,
-    push_scene_pocket_params,
     sync_derived_material,
+    update_flat_material_image,
     update_pocket_material_image,
 )
 from .translations import tr
@@ -66,9 +68,10 @@ def _ensure_slot_index(obj, mat):
 
 def _object_has_cnc_slots(obj):
     if obj is None or obj.type != "MESH":
-        return False, False, False, False
+        return False, False, False, False, False
     return (
         bool(get_pocket_material_indices(obj)),
+        bool(get_flat_material_indices(obj)),
         bool(get_sidewall_material_indices(obj)),
         bool(get_fillet_material_indices(obj)),
         bool(get_chamfer_material_indices(obj)),
@@ -77,17 +80,20 @@ def _object_has_cnc_slots(obj):
 
 def _count_cnc_faces_fast(obj):
     if obj is None or obj.type != "MESH":
-        return 0, 0, 0, 0
+        return 0, 0, 0, 0, 0
     p_slots = get_pocket_material_indices(obj)
+    fl_slots = get_flat_material_indices(obj)
     s_slots = get_sidewall_material_indices(obj)
     f_slots = get_fillet_material_indices(obj)
     c_slots = get_chamfer_material_indices(obj)
-    p_cnt = s_cnt = f_cnt = c_cnt = 0
-    if p_slots or s_slots or f_slots or c_slots:
+    p_cnt = fl_cnt = s_cnt = f_cnt = c_cnt = 0
+    if p_slots or fl_slots or s_slots or f_slots or c_slots:
         for poly in obj.data.polygons:
             mi = poly.material_index
             if mi in p_slots:
                 p_cnt += 1
+            elif mi in fl_slots:
+                fl_cnt += 1
             elif mi in s_slots:
                 s_cnt += 1
             elif mi in f_slots:
@@ -96,12 +102,16 @@ def _count_cnc_faces_fast(obj):
                 c_cnt += 1
     op = obj.cnc_toolpath
     op.pocket_face_count = p_cnt
+    op.flat_face_count = fl_cnt
     op.sidewall_face_count = s_cnt
     op.fillet_face_count = f_cnt
     op.chamfer_face_count = c_cnt
     if p_cnt == 0:
         op.pocket_group_count = 0
         op.pocket_df_valid = False
+    if fl_cnt == 0:
+        op.flat_group_count = 0
+        op.flat_df_valid = False
     if s_cnt == 0:
         op.sidewall_group_count = 0
         op.sidewall_uv_valid = False
@@ -111,16 +121,20 @@ def _count_cnc_faces_fast(obj):
     if c_cnt == 0:
         op.chamfer_group_count = 0
         op.chamfer_uv_valid = False
-    return p_cnt, s_cnt, f_cnt, c_cnt
+    return p_cnt, fl_cnt, s_cnt, f_cnt, c_cnt
 
 
 def _rebuild_object_cnc_data(obj, scene):
-    """Rebuild distance fields & UVs for all assigned CNC surface types on obj."""
-    p_cnt, s_cnt, f_cnt, c_cnt = _count_cnc_faces_fast(obj)
+    """Rebuild distance fields & UVs for all 5 assigned CNC surface types on obj."""
+    p_cnt, fl_cnt, s_cnt, f_cnt, c_cnt = _count_cnc_faces_fast(obj)
     if p_cnt > 0:
         res = bake_object_pocket_distance_field(obj, scene)
         update_pocket_material_image(obj, res.get("image"), scene)
         push_object_pocket_params(obj, scene)
+    if fl_cnt > 0:
+        res = bake_object_flat_distance_field(obj, scene)
+        update_flat_material_image(obj, res.get("image"), scene)
+        push_object_flat_params(obj, scene)
     if s_cnt > 0:
         build_object_sidewall_uvs(obj)
         push_object_sidewall_params(obj)
@@ -130,7 +144,7 @@ def _rebuild_object_cnc_data(obj, scene):
     if c_cnt > 0:
         build_object_chamfer_uvs(obj)
         push_object_chamfer_params(obj)
-    return p_cnt, s_cnt, f_cnt, c_cnt
+    return p_cnt, fl_cnt, s_cnt, f_cnt, c_cnt
 
 
 def _assign_selected_faces(context, kind):
@@ -189,8 +203,7 @@ def _assign_selected_faces(context, kind):
     for obj in touched_objs:
         _rebuild_object_cnc_data(obj, scene)
 
-    # Auto-focus the matching UI parameter tab so the user can tweak immediately
-    if kind in ("POCKET", "SIDEWALL", "FILLET", "CHAMFER"):
+    if kind in ("POCKET", "FLAT", "SIDEWALL", "FILLET", "CHAMFER"):
         scene.cnc_toolpath.active_ui_tab = kind
 
     return total_assigned, touched_objs
@@ -215,20 +228,27 @@ class CNC_OT_init_system(bpy.types.Operator):
                 continue
             if not any(_object_has_cnc_slots(obj)):
                 continue
-            df_img = (
-                bpy.data.images.get(obj.cnc_toolpath.pocket_df_image_name)
-                if obj.cnc_toolpath.pocket_df_image_name
+            op = obj.cnc_toolpath
+            p_img = (
+                bpy.data.images.get(op.pocket_df_image_name)
+                if op.pocket_df_image_name
                 else bpy.data.images.get(f"CNC_DF_{obj.name}")
+            )
+            fl_img = (
+                bpy.data.images.get(op.flat_df_image_name)
+                if op.flat_df_image_name
+                else bpy.data.images.get(f"CNC_FLAT_DF_{obj.name}")
             )
             for slot in obj.material_slots:
                 m = slot.material
                 if is_any_cnc_material(m):
-                    sync_derived_material(m, obj, scene, df_image=df_img)
+                    df_i = fl_img if is_flat_material(m) else p_img
+                    sync_derived_material(m, obj, scene, df_image=df_i)
             if obj.mode == "OBJECT":
                 _count_cnc_faces_fast(obj)
+            push_all_object_params(obj, scene)
             synced_objs += 1
 
-        push_scene_pocket_params(scene)
         self.report({"INFO"}, f"{tr('CNC Toolpath system initialized')} v{ADDON_VERSION} ({synced_objs})")
         return {"FINISHED"}
 
@@ -249,6 +269,25 @@ class CNC_OT_assign_pocket(bpy.types.Operator):
             self.report({"WARNING"}, tr("Please select at least one face in Edit Mode"))
             return {"CANCELLED"}
         self.report({"INFO"}, f"{tr('Pocket')}: {count} {tr('Faces')}")
+        return {"FINISHED"}
+
+
+class CNC_OT_assign_flat(bpy.types.Operator):
+    bl_idname = "cnc_toolpath.assign_flat"
+    bl_label = "Assign Flat"
+    bl_description = "Convert selected faces into CNC flat face toolpath surfaces (independent planar settings)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "EDIT_MESH" and context.active_object is not None
+
+    def execute(self, context):
+        count, _objs = _assign_selected_faces(context, "FLAT")
+        if count == 0:
+            self.report({"WARNING"}, tr("Please select at least one face in Edit Mode"))
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"{tr('Flat Face')}: {count} {tr('Faces')}")
         return {"FINISHED"}
 
 
@@ -430,7 +469,6 @@ class CNC_OT_select_sidewalls(bpy.types.Operator):
 
 
 def _face_is_large_flat(face, area_thresh):
-    """Return True if face is a large flat planar face (all smooth edges < 1.2 deg)."""
     if face.calc_area() <= area_thresh:
         return False
     for e in face.edges:
@@ -462,9 +500,7 @@ class CNC_OT_select_fillets(bpy.types.Operator):
         seed_areas = sorted(f.calc_area() for f in seeds)
         med_area = max(seed_areas[len(seed_areas) // 2], 1e-10)
         area_cutoff = med_area * 4.5
-        seed_max_edge = max(
-            max(e.calc_length() for e in f.edges) for f in seeds
-        )
+        seed_max_edge = max(max(e.calc_length() for e in f.edges) for f in seeds)
         edge_len_cutoff = max(seed_max_edge * 2.4, 1e-4)
 
         visited = {f.index for f in seeds}
@@ -475,18 +511,15 @@ class CNC_OT_select_fillets(bpy.types.Operator):
                 if len(e.link_faces) != 2:
                     continue
                 ang_deg = math.degrees(e.calc_face_angle(0.0))
-                # Stay strictly inside smooth fillet curvature (< 26 deg); never jump sharp creases!
                 if ang_deg > 26.0:
                     continue
                 nb = e.link_faces[0] if e.link_faces[1] == cur else e.link_faces[1]
                 if nb.index in visited or nb.material_index not in seed_mats:
                     continue
-                # Stop before spilling onto large flat planes or long vertical sidewall strips
                 if nb.calc_area() > area_cutoff or _face_is_large_flat(nb, area_cutoff):
                     continue
                 if max(ne.calc_length() for ne in nb.edges) > edge_len_cutoff:
                     continue
-                # Require neighbor to sit on an actively curved fillet strip (2.5..26 deg bending)
                 has_curve = any(
                     len(ne.link_faces) == 2 and 2.5 <= math.degrees(ne.calc_face_angle(0.0)) <= 26.0
                     for ne in nb.edges
@@ -533,8 +566,6 @@ class CNC_OT_select_chamfers(bpy.types.Operator):
                 if len(e.link_faces) != 2:
                     continue
                 ang_deg = math.degrees(e.calc_face_angle(0.0))
-                # Chamfer ribbons have crisp >= 22 deg border creases against walls/floors,
-                # while internal segments along circular/faceted bevels bend by < 22 deg.
                 if ang_deg >= 22.0:
                     continue
                 nb = e.link_faces[0] if e.link_faces[1] == cur else e.link_faces[1]
@@ -560,33 +591,19 @@ class CNC_OT_apply_preset(bpy.types.Operator):
     def execute(self, context):
         scene = context.scene
         sp = scene.cnc_toolpath
-        obj = context.active_object
-        preset_id = sp.machining_preset
-        preset = find_preset_by_id(preset_id)
+        preset = find_preset_by_id(sp.machining_preset)
         if preset is None:
             return {"CANCELLED"}
 
-        for k, v in preset.get("scene", {}).items():
-            if hasattr(sp, k):
-                try:
-                    setattr(sp, k, v)
-                except Exception:
-                    pass
+        targets = [o for o in context.selected_objects if o.type == "MESH"]
+        if not targets and context.active_object and context.active_object.type == "MESH":
+            targets = [context.active_object]
 
-        if obj is not None and obj.type == "MESH" and hasattr(obj, "cnc_toolpath"):
-            op = obj.cnc_toolpath
-            for k, v in preset.get("object", {}).items():
-                if hasattr(op, k):
-                    try:
-                        setattr(op, k, v)
-                    except Exception:
-                        pass
-            push_object_pocket_params(obj, scene)
-            push_object_sidewall_params(obj)
-            push_object_fillet_params(obj)
-            push_object_chamfer_params(obj)
+        target_planar = "FLAT" if sp.active_ui_tab == "FLAT" else "POCKET"
+        for obj in targets:
+            apply_preset_to_object(preset, obj, target_planar=target_planar)
+            push_all_object_params(obj, scene)
 
-        push_scene_pocket_params(scene)
         self.report({"INFO"}, f"{tr('Preset applied')}: {tr(preset['name'])}")
         return {"FINISHED"}
 
@@ -610,8 +627,7 @@ class CNC_OT_save_preset(bpy.types.Operator):
         return context.window_manager.invoke_props_dialog(self, width=300)
 
     def draw(self, context):
-        layout = self.layout
-        layout.prop(self, "preset_name")
+        self.layout.prop(self, "preset_name")
 
     def execute(self, context):
         name = self.preset_name.strip()
@@ -665,8 +681,8 @@ def _update_objects(objects, scene):
             continue
         if not any(_object_has_cnc_slots(obj)):
             continue
-        p_cnt, s_cnt, f_cnt, c_cnt = _rebuild_object_cnc_data(obj, scene)
-        if p_cnt or s_cnt or f_cnt or c_cnt:
+        counts = _rebuild_object_cnc_data(obj, scene)
+        if any(counts):
             updated += 1
     return updated
 
@@ -736,17 +752,24 @@ class CNC_OT_resync_base(bpy.types.Operator):
         synced = 0
         done_mats = set()
         for obj in targets:
-            df_img = (
-                bpy.data.images.get(obj.cnc_toolpath.pocket_df_image_name)
-                if obj.cnc_toolpath.pocket_df_image_name
+            op = obj.cnc_toolpath
+            p_img = (
+                bpy.data.images.get(op.pocket_df_image_name)
+                if op.pocket_df_image_name
                 else bpy.data.images.get(f"CNC_DF_{obj.name}")
+            )
+            fl_img = (
+                bpy.data.images.get(op.flat_df_image_name)
+                if op.flat_df_image_name
+                else bpy.data.images.get(f"CNC_FLAT_DF_{obj.name}")
             )
             for slot in obj.material_slots:
                 m = slot.material
                 if m is None or m.name in done_mats:
                     continue
                 if is_any_cnc_material(m):
-                    if sync_derived_material(m, obj, scene, df_image=df_img):
+                    df_i = fl_img if is_flat_material(m) else p_img
+                    if sync_derived_material(m, obj, scene, df_image=df_i):
                         done_mats.add(m.name)
                         synced += 1
 
@@ -777,6 +800,7 @@ class CNC_OT_select_object(bpy.types.Operator):
 CLASSES = (
     CNC_OT_init_system,
     CNC_OT_assign_pocket,
+    CNC_OT_assign_flat,
     CNC_OT_assign_sidewall,
     CNC_OT_assign_fillet,
     CNC_OT_assign_chamfer,

@@ -18,11 +18,13 @@ _ENTRIES = {
     "Edit Mode — Assign Faces": ("编辑模式 · 制作刀纹面", "編集モード · 加工面を割当"),
     "Smart Select": ("智能辅助选面", "スマート面選択"),
     "Pocket": ("凹腔", "ポケット"),
+    "Flat Face": ("平面", "平面"),
     "Sidewall": ("侧壁", "側壁"),
     "Fillet": ("圆角", "R面"),
     "Chamfer": ("倒角", "面取り"),
     "Restore Base Material": ("恢复为基础材质", "元マテリアルに戻す"),
     "Assign Pocket": ("制作凹腔刀路", "ポケット加工を割当"),
+    "Assign Flat": ("制作平面刀路", "平面加工を割当"),
     "Assign Sidewall": ("制作侧壁竖纹", "側壁縦縞を割当"),
     "Assign Fillet": ("制作圆角刀路", "フィレット加工を割当"),
     "Assign Chamfer": ("制作倒角刀路", "面取り加工を割当"),
@@ -77,8 +79,9 @@ _ENTRIES = {
     "Active Tab": ("当前参数分页", "表示タブ"),
     "Active Object": ("当前物体", "アクティブ物体"),
 
-    # Pocket Modes
+    # Pocket / Flat Modes
     "Pocket Mode": ("凹腔模式", "ポケット加工モード"),
+    "Flat Mode": ("平面模式", "平面加工モード"),
     "Contour Offset": ("沿边轮廓", "輪郭オフセット"),
     "Parallel Finish": ("平行精铣", "平行仕上げ"),
     "Continuous Spiral": ("连续螺旋", "連続スパイラル"),
@@ -155,8 +158,12 @@ _ENTRIES = {
         "共有 CNC シェーダーノードグループを初期化・再構築して再同期",
     ),
     "Convert selected faces into CNC pocket toolpath surfaces and bake 2D distance field": (
-        "将所选面制作成凹腔平面刀路，并自动烘焙 2D 边界距离场与精确弧长坐标",
-        "選択面をポケット平面ツールパスに変換し、2D 距離場を自動ベイク",
+        "将所选面制作成凹腔刀路，并自动烘焙 2D 边界距离场与精确弧长坐标",
+        "選択面をポケットツールパスに変換し、2D 距離場を自動ベイク",
+    ),
+    "Convert selected faces into CNC flat face toolpath surfaces (independent planar settings)": (
+        "将所选面制作成独立平面刀路（复用凹腔全部 5 种走刀与弧纹算法，参数与凹腔相互独立）",
+        "選択面を独立した平面加工に変換（ポケットと同じ全5モードを使用、設定は独立）",
     ),
     "Convert selected faces into CNC vertical sidewall surfaces with continuous arc-length UVs": (
         "将所选面制作成垂直侧壁竖纹，并生成连续弧长与刀轴切线坐标",

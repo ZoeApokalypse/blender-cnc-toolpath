@@ -3,11 +3,11 @@
 
 bl_info = {
     "name": "CNC Toolpath Generator (CNC 刀路)",
-    "author": "CNC Toolpath v2.2",
-    "version": (2, 2, 1),
+    "author": "CNC Toolpath v2.3",
+    "version": (2, 3, 0),
     "blender": (5, 2, 0),
     "location": "View3D > Sidebar (N) > CNC Toolpath",
-    "description": "Physically grounded CNC toolmark shader & geometry generator for Pockets, Sidewalls, Fillets, and Chamfers (EN/ZH/JA)",
+    "description": "Per-object physically grounded CNC toolmark generator for Pockets, Flats, Sidewalls, Fillets, and Chamfers (EN/ZH/JA)",
     "category": "Material",
 }
 

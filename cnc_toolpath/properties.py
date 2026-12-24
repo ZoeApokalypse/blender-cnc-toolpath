@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Scene and Object PropertyGroups for CNC Toolpath Generator (v2.2)."""
+"""Scene (UI/Cache) and Per-Object 5-Surface PropertyGroups for CNC Toolpath v2.3."""
 
 import bpy
 from bpy.props import (
@@ -66,16 +66,25 @@ from .presets import get_preset_enum_items
 from .shaders import (
     push_object_chamfer_params,
     push_object_fillet_params,
+    push_object_flat_params,
     push_object_pocket_params,
     push_object_sidewall_params,
-    push_scene_pocket_params,
 )
 
+_PLANAR_MODE_ITEMS = [
+    (POCKET_MODE_CONTOUR, "Contour Offset", "Offset rings following exact 2D pocket boundaries"),
+    (POCKET_MODE_PARALLEL, "Parallel Finish", "Zigzag parallel raster passes at a custom angle"),
+    (POCKET_MODE_SPIRAL, "Continuous Spiral", "Seamless counter-clockwise Archimedean spiral"),
+    (POCKET_MODE_FACE_MILL, "Face Mill", "Wide fly-cutter sweeping arcs with trailing crosshatch"),
+    (POCKET_MODE_TROCHOIDAL, "Trochoidal HSM", "High-speed dynamic crescent clearing toolpaths"),
+]
 
-def _on_scene_pocket_update(self, context):
-    scene = context.scene if context else getattr(self, "id_data", None)
-    if scene is not None:
-        push_scene_pocket_params(scene)
+_RESOLUTION_ITEMS = [
+    ("512", "512", "512 px (Fastest)"),
+    ("1024", "1024", "1024 px"),
+    ("2048", "2048", "2048 px (Recommended)"),
+    ("4096", "4096", "4096 px (Ultra Sharp)"),
+]
 
 
 def _on_object_pocket_update(self, context):
@@ -83,6 +92,13 @@ def _on_object_pocket_update(self, context):
     scene = context.scene if context else None
     if obj is not None:
         push_object_pocket_params(obj, scene)
+
+
+def _on_object_flat_update(self, context):
+    obj = getattr(self, "id_data", None)
+    scene = context.scene if context else None
+    if obj is not None:
+        push_object_flat_params(obj, scene)
 
 
 def _on_object_sidewall_param_update(self, context):
@@ -115,6 +131,10 @@ def _on_object_chamfer_update(self, context):
 
 
 class CNCToolpathSceneSettings(bpy.types.PropertyGroup):
+    """Scene-level UI navigation, preset picker, and EXR cache path only.
+    All 5 machining surface parameter sets live per-object on CNCToolpathObjectSettings.
+    """
+
     machining_preset: EnumProperty(
         name="Machining Preset",
         description="Apply the selected built-in or custom machining preset",
@@ -122,136 +142,15 @@ class CNCToolpathSceneSettings(bpy.types.PropertyGroup):
     )
     active_ui_tab: EnumProperty(
         name="Active Tab",
-        description="Switch between Pocket, Sidewall, Fillet, and Chamfer parameter views",
+        description="Switch between Pocket, Flat, Sidewall, Fillet, and Chamfer parameter views",
         items=[
-            ("POCKET", "Pocket", "Planar pocket & face milling parameters", "MESH_GRID", 0),
-            ("SIDEWALL", "Sidewall", "Vertical sidewall milling parameters", "MOD_ARRAY", 1),
-            ("FILLET", "Fillet", "Curved fillet machining parameters", "SPHERECURVE", 2),
-            ("CHAMFER", "Chamfer", "Angled chamfer & countersink parameters", "MOD_BEVEL", 3),
+            ("POCKET", "Pocket", "Pocket milling parameters", "MESH_GRID", 0),
+            ("FLAT", "Flat Face", "Flat face milling parameters", "MESH_PLANE", 1),
+            ("SIDEWALL", "Sidewall", "Vertical sidewall milling parameters", "MOD_ARRAY", 2),
+            ("FILLET", "Fillet", "Curved fillet machining parameters", "SPHERECURVE", 3),
+            ("CHAMFER", "Chamfer", "Angled chamfer & countersink parameters", "MOD_BEVEL", 4),
         ],
         default="POCKET",
-    )
-    group_resolution: EnumProperty(
-        name="Group Resolution",
-        description="Baked 2D signed distance field texture resolution per planar pocket group",
-        items=[
-            ("512", "512", "512 px (Fastest)"),
-            ("1024", "1024", "1024 px"),
-            ("2048", "2048", "2048 px (Recommended)"),
-            ("4096", "4096", "4096 px (Ultra Sharp)"),
-        ],
-        default=DEFAULT_GROUP_RESOLUTION,
-    )
-    corner_smooth_mm: FloatProperty(
-        name="Corner Smoothing (mm)",
-        description="HSM corner-rounding radius for contour offsets (click Update after changing)",
-        default=DEFAULT_CORNER_SMOOTH_MM,
-        min=0.0,
-        soft_min=0.0,
-        soft_max=3.0,
-        max=10.0,
-        precision=2,
-        step=5,
-    )
-    stepover_mm: FloatProperty(
-        name="Stepover (mm)",
-        description="Physical spacing between adjacent CNC toolpath passes (mm)",
-        default=DEFAULT_STEPOVER_MM,
-        min=0.05,
-        soft_min=0.10,
-        soft_max=10.0,
-        max=50.0,
-        precision=2,
-        step=5,
-        update=_on_scene_pocket_update,
-    )
-    scallop_height_um: FloatProperty(
-        name="Scallop Height (µm)",
-        description="Cusp ridge height remaining between adjacent toolpath passes (µm)",
-        default=DEFAULT_SCALLOP_HEIGHT_UM,
-        min=0.0,
-        soft_min=0.0,
-        soft_max=300.0,
-        max=2000.0,
-        precision=2,
-        step=100,
-        update=_on_scene_pocket_update,
-    )
-    normal_strength: FloatProperty(
-        name="Normal Strength",
-        description="Overall bump/normal intensity multiplier for pocket toolmarks",
-        default=DEFAULT_NORMAL_STRENGTH,
-        min=0.0,
-        soft_min=0.0,
-        soft_max=3.0,
-        max=10.0,
-        precision=2,
-        step=5,
-        update=_on_scene_pocket_update,
-    )
-    cutter_bluntness: FloatProperty(
-        name="Cutter Bluntness",
-        description="Cross-sectional ridge curvature (2.0 = standard parabolic cusp)",
-        default=DEFAULT_CUTTER_BLUNTNESS,
-        min=0.15,
-        soft_min=0.5,
-        soft_max=5.0,
-        max=10.0,
-        precision=2,
-        step=5,
-        update=_on_scene_pocket_update,
-    )
-    realism: FloatProperty(
-        name="Toolmark Realism",
-        description="Realism of per-pass depth/sheen variation and per-tooth runout (no blotchy noise)",
-        default=DEFAULT_REALISM,
-        min=0.0,
-        max=1.0,
-        precision=2,
-        step=1,
-        update=_on_scene_pocket_update,
-    )
-    pocket_anisotropy: FloatProperty(
-        name="Path Anisotropy",
-        description="Anisotropic brushed metallic sheen aligned strictly along the 3D cutter travel direction",
-        default=DEFAULT_POCKET_ANISOTROPY,
-        min=0.0,
-        max=0.95,
-        precision=2,
-        step=2,
-        update=_on_scene_pocket_update,
-    )
-    feed_arc_strength: FloatProperty(
-        name="Bottom Feed Arcs",
-        description="Strength of orthogonal non-circular cycloidal bottom-cutter micro-milling arcs (works across all 5 pocket modes)",
-        default=DEFAULT_FEED_ARC_STRENGTH,
-        min=0.0,
-        max=1.0,
-        precision=2,
-        step=2,
-        update=_on_scene_pocket_update,
-    )
-    feed_per_tooth_mm: FloatProperty(
-        name="Feed / RPM (mm/tooth)",
-        description="Ratio of feed rate to spindle RPM (feed per tooth fz): smaller = denser arcs, larger = wider & more skewed cycloids",
-        default=DEFAULT_FEED_PER_TOOTH_MM,
-        min=0.02,
-        soft_min=0.06,
-        soft_max=1.20,
-        max=5.0,
-        precision=2,
-        step=1,
-        update=_on_scene_pocket_update,
-    )
-    junction_mark_strength: FloatProperty(
-        name="Junction Mark",
-        description="Independent control for toolpath convergence / retract marks along medial-axis junctions (0 = completely clean)",
-        default=DEFAULT_JUNCTION_MARK_STRENGTH,
-        min=0.0,
-        max=1.0,
-        precision=2,
-        step=2,
-        update=_on_scene_pocket_update,
     )
     cache_dir: StringProperty(
         name="Distance Field Cache Folder",
@@ -262,17 +161,17 @@ class CNCToolpathSceneSettings(bpy.types.PropertyGroup):
 
 
 class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
-    # ---- Pocket per-object strategy ----
+    """Per-object CNC machining settings: same type on the same object shares settings;
+    different objects are 100% independent across all 5 surface types!
+    """
+
+    # =====================================================================
+    # 1. Pocket (`凹腔` / `_刀路`) — Per-Object Parameters
+    # =====================================================================
     pocket_mode: EnumProperty(
         name="Pocket Mode",
-        description="Milling toolpath strategy for planar pocket faces on this object",
-        items=[
-            (POCKET_MODE_CONTOUR, "Contour Offset", "Offset rings following exact 2D pocket boundaries"),
-            (POCKET_MODE_PARALLEL, "Parallel Finish", "Zigzag parallel raster passes at a custom angle"),
-            (POCKET_MODE_SPIRAL, "Continuous Spiral", "Seamless counter-clockwise Archimedean spiral"),
-            (POCKET_MODE_FACE_MILL, "Face Mill", "Wide fly-cutter sweeping arcs with trailing crosshatch"),
-            (POCKET_MODE_TROCHOIDAL, "Trochoidal HSM", "High-speed dynamic crescent clearing toolpaths"),
-        ],
+        description="Milling toolpath strategy for pocket faces on this object",
+        items=_PLANAR_MODE_ITEMS,
         default=POCKET_MODE_CONTOUR,
         update=_on_object_pocket_update,
     )
@@ -340,8 +239,319 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         step=2,
         update=_on_object_pocket_update,
     )
+    group_resolution: EnumProperty(
+        name="Group Resolution",
+        description="Baked 2D signed distance field texture resolution per planar group",
+        items=_RESOLUTION_ITEMS,
+        default=DEFAULT_GROUP_RESOLUTION,
+    )
+    corner_smooth_mm: FloatProperty(
+        name="Corner Smoothing (mm)",
+        description="HSM corner-rounding radius for contour offsets (click Update after changing)",
+        default=DEFAULT_CORNER_SMOOTH_MM,
+        min=0.0,
+        soft_min=0.0,
+        soft_max=3.0,
+        max=10.0,
+        precision=2,
+        step=5,
+    )
+    stepover_mm: FloatProperty(
+        name="Stepover (mm)",
+        description="Physical spacing between adjacent CNC toolpath passes (mm)",
+        default=DEFAULT_STEPOVER_MM,
+        min=0.05,
+        soft_min=0.10,
+        soft_max=10.0,
+        max=50.0,
+        precision=2,
+        step=5,
+        update=_on_object_pocket_update,
+    )
+    scallop_height_um: FloatProperty(
+        name="Scallop Height (µm)",
+        description="Cusp ridge height remaining between adjacent toolpath passes (µm)",
+        default=DEFAULT_SCALLOP_HEIGHT_UM,
+        min=0.0,
+        soft_min=0.0,
+        soft_max=300.0,
+        max=2000.0,
+        precision=2,
+        step=100,
+        update=_on_object_pocket_update,
+    )
+    normal_strength: FloatProperty(
+        name="Normal Strength",
+        description="Overall bump/normal intensity multiplier",
+        default=DEFAULT_NORMAL_STRENGTH,
+        min=0.0,
+        soft_min=0.0,
+        soft_max=3.0,
+        max=10.0,
+        precision=2,
+        step=5,
+        update=_on_object_pocket_update,
+    )
+    cutter_bluntness: FloatProperty(
+        name="Cutter Bluntness",
+        description="Cross-sectional ridge curvature (2.0 = standard parabolic cusp)",
+        default=DEFAULT_CUTTER_BLUNTNESS,
+        min=0.15,
+        soft_min=0.5,
+        soft_max=5.0,
+        max=10.0,
+        precision=2,
+        step=5,
+        update=_on_object_pocket_update,
+    )
+    realism: FloatProperty(
+        name="Toolmark Realism",
+        description="Realism of per-pass depth/sheen variation and per-tooth runout (no blotchy noise)",
+        default=DEFAULT_REALISM,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        step=1,
+        update=_on_object_pocket_update,
+    )
+    pocket_anisotropy: FloatProperty(
+        name="Path Anisotropy",
+        description="Anisotropic brushed metallic sheen aligned strictly along the 3D cutter travel direction",
+        default=DEFAULT_POCKET_ANISOTROPY,
+        min=0.0,
+        max=0.95,
+        precision=2,
+        step=2,
+        update=_on_object_pocket_update,
+    )
+    feed_arc_strength: FloatProperty(
+        name="Bottom Feed Arcs",
+        description="Strength of orthogonal non-circular cycloidal bottom-cutter micro-milling arcs (works across all 5 pocket modes)",
+        default=DEFAULT_FEED_ARC_STRENGTH,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        step=2,
+        update=_on_object_pocket_update,
+    )
+    feed_per_tooth_mm: FloatProperty(
+        name="Feed / RPM (mm/tooth)",
+        description="Ratio of feed rate to spindle RPM (feed per tooth fz): smaller = denser arcs, larger = wider & more skewed cycloids",
+        default=DEFAULT_FEED_PER_TOOTH_MM,
+        min=0.02,
+        soft_min=0.06,
+        soft_max=1.20,
+        max=5.0,
+        precision=2,
+        step=1,
+        update=_on_object_pocket_update,
+    )
+    junction_mark_strength: FloatProperty(
+        name="Junction Mark",
+        description="Independent control for toolpath convergence / retract marks along medial-axis junctions (0 = completely clean)",
+        default=DEFAULT_JUNCTION_MARK_STRENGTH,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        step=2,
+        update=_on_object_pocket_update,
+    )
 
-    # ---- Sidewall per-object parameters ----
+    # =====================================================================
+    # 2. Flat (`平面` / `_平面`) — 5th Independent Type (Full Pocket Engine Reuse!)
+    # =====================================================================
+    flat_mode: EnumProperty(
+        name="Flat Mode",
+        description="Milling toolpath strategy for flat faces on this object",
+        items=_PLANAR_MODE_ITEMS,
+        default=POCKET_MODE_CONTOUR,
+        update=_on_object_flat_update,
+    )
+    flat_parallel_angle: FloatProperty(
+        name="Path Angle (°)",
+        description="Travel angle for Parallel, Face Mill, and Trochoidal modes (degrees)",
+        default=0.0,
+        min=-180.0,
+        max=180.0,
+        precision=2,
+        step=100,
+        update=_on_object_flat_update,
+    )
+    flat_spiral_offset_x: FloatProperty(
+        name="Center Offset X (mm)",
+        description="Spiral origin X offset in local plane coordinates (mm)",
+        default=0.0,
+        soft_min=-100.0,
+        soft_max=100.0,
+        precision=2,
+        step=50,
+        update=_on_object_flat_update,
+    )
+    flat_spiral_offset_y: FloatProperty(
+        name="Center Offset Y (mm)",
+        description="Spiral origin Y offset in local plane coordinates (mm)",
+        default=0.0,
+        soft_min=-100.0,
+        soft_max=100.0,
+        precision=2,
+        step=50,
+        update=_on_object_flat_update,
+    )
+    flat_cutter_diameter_mm: FloatProperty(
+        name="Cutter Diameter (mm)",
+        description="Physical cutter diameter controlling sweep arc radius and lane width (mm)",
+        default=DEFAULT_CUTTER_DIAMETER_MM,
+        min=1.0,
+        soft_min=3.0,
+        soft_max=80.0,
+        max=300.0,
+        precision=2,
+        step=50,
+        update=_on_object_flat_update,
+    )
+    flat_feed_pitch_mm: FloatProperty(
+        name="Feed per Rev (mm)",
+        description="Spacing between sweeping arcs per spindle revolution in Face Mill mode (mm)",
+        default=DEFAULT_FEED_PITCH_MM,
+        min=0.04,
+        soft_min=0.08,
+        soft_max=3.0,
+        max=20.0,
+        precision=2,
+        step=2,
+        update=_on_object_flat_update,
+    )
+    flat_trailing_crosshatch: FloatProperty(
+        name="Trailing Crosshatch",
+        description="Back-cutting trailing-edge crosshatch overlap from slight spindle tram tilt",
+        default=DEFAULT_TRAILING_CROSSHATCH,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        step=2,
+        update=_on_object_flat_update,
+    )
+    flat_group_resolution: EnumProperty(
+        name="Group Resolution",
+        description="Baked 2D signed distance field texture resolution per planar group",
+        items=_RESOLUTION_ITEMS,
+        default=DEFAULT_GROUP_RESOLUTION,
+    )
+    flat_corner_smooth_mm: FloatProperty(
+        name="Corner Smoothing (mm)",
+        description="HSM corner-rounding radius for contour offsets (click Update after changing)",
+        default=DEFAULT_CORNER_SMOOTH_MM,
+        min=0.0,
+        soft_min=0.0,
+        soft_max=3.0,
+        max=10.0,
+        precision=2,
+        step=5,
+    )
+    flat_stepover_mm: FloatProperty(
+        name="Stepover (mm)",
+        description="Physical spacing between adjacent CNC toolpath passes (mm)",
+        default=DEFAULT_STEPOVER_MM,
+        min=0.05,
+        soft_min=0.10,
+        soft_max=10.0,
+        max=50.0,
+        precision=2,
+        step=5,
+        update=_on_object_flat_update,
+    )
+    flat_scallop_height_um: FloatProperty(
+        name="Scallop Height (µm)",
+        description="Cusp ridge height remaining between adjacent toolpath passes (µm)",
+        default=DEFAULT_SCALLOP_HEIGHT_UM,
+        min=0.0,
+        soft_min=0.0,
+        soft_max=300.0,
+        max=2000.0,
+        precision=2,
+        step=100,
+        update=_on_object_flat_update,
+    )
+    flat_normal_strength: FloatProperty(
+        name="Normal Strength",
+        description="Overall bump/normal intensity multiplier",
+        default=DEFAULT_NORMAL_STRENGTH,
+        min=0.0,
+        soft_min=0.0,
+        soft_max=3.0,
+        max=10.0,
+        precision=2,
+        step=5,
+        update=_on_object_flat_update,
+    )
+    flat_cutter_bluntness: FloatProperty(
+        name="Cutter Bluntness",
+        description="Cross-sectional ridge curvature (2.0 = standard parabolic cusp)",
+        default=DEFAULT_CUTTER_BLUNTNESS,
+        min=0.15,
+        soft_min=0.5,
+        soft_max=5.0,
+        max=10.0,
+        precision=2,
+        step=5,
+        update=_on_object_flat_update,
+    )
+    flat_realism: FloatProperty(
+        name="Toolmark Realism",
+        description="Realism of per-pass depth/sheen variation and per-tooth runout (no blotchy noise)",
+        default=DEFAULT_REALISM,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        step=1,
+        update=_on_object_flat_update,
+    )
+    flat_anisotropy: FloatProperty(
+        name="Path Anisotropy",
+        description="Anisotropic brushed metallic sheen aligned strictly along the 3D cutter travel direction",
+        default=DEFAULT_POCKET_ANISOTROPY,
+        min=0.0,
+        max=0.95,
+        precision=2,
+        step=2,
+        update=_on_object_flat_update,
+    )
+    flat_feed_arc_strength: FloatProperty(
+        name="Bottom Feed Arcs",
+        description="Strength of orthogonal non-circular cycloidal bottom-cutter micro-milling arcs (works across all 5 pocket modes)",
+        default=DEFAULT_FEED_ARC_STRENGTH,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        step=2,
+        update=_on_object_flat_update,
+    )
+    flat_feed_per_tooth_mm: FloatProperty(
+        name="Feed / RPM (mm/tooth)",
+        description="Ratio of feed rate to spindle RPM (feed per tooth fz): smaller = denser arcs, larger = wider & more skewed cycloids",
+        default=DEFAULT_FEED_PER_TOOTH_MM,
+        min=0.02,
+        soft_min=0.06,
+        soft_max=1.20,
+        max=5.0,
+        precision=2,
+        step=1,
+        update=_on_object_flat_update,
+    )
+    flat_junction_mark_strength: FloatProperty(
+        name="Junction Mark",
+        description="Independent control for toolpath convergence / retract marks along medial-axis junctions (0 = completely clean)",
+        default=DEFAULT_JUNCTION_MARK_STRENGTH,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        step=2,
+        update=_on_object_flat_update,
+    )
+
+    # =====================================================================
+    # 3. Sidewall (`侧壁` / `_竖纹`) — Per-Object Parameters
+    # =====================================================================
     sidewall_axis: EnumProperty(
         name="Sidewall Axis",
         description="Spindle tool axis direction in local object coordinates",
@@ -461,7 +671,9 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_sidewall_param_update,
     )
 
-    # ---- Fillet per-object parameters (independent surface type) ----
+    # =====================================================================
+    # 4. Fillet (`圆角` / `_圆角`) — Per-Object Parameters
+    # =====================================================================
     fillet_mode: EnumProperty(
         name="Fillet Mode",
         description="Machining strategy for rounded fillet surfaces",
@@ -559,7 +771,9 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_fillet_update,
     )
 
-    # ---- Chamfer per-object parameters (independent surface type) ----
+    # =====================================================================
+    # 5. Chamfer (`倒角` / `_倒角`) — Per-Object Parameters
+    # =====================================================================
     chamfer_mode: EnumProperty(
         name="Chamfer Mode",
         description="Machining strategy for chamfered bevels and countersinks",
@@ -655,11 +869,18 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_chamfer_update,
     )
 
-    # ---- Runtime cached metadata for all 4 surface types ----
+    # =====================================================================
+    # Runtime cached metadata for all 5 surface types
+    # =====================================================================
     pocket_face_count: IntProperty(default=0)
     pocket_group_count: IntProperty(default=0)
     pocket_df_valid: BoolProperty(default=False)
     pocket_df_image_name: StringProperty(default="")
+
+    flat_face_count: IntProperty(default=0)
+    flat_group_count: IntProperty(default=0)
+    flat_df_valid: BoolProperty(default=False)
+    flat_df_image_name: StringProperty(default="")
 
     sidewall_face_count: IntProperty(default=0)
     sidewall_group_count: IntProperty(default=0)

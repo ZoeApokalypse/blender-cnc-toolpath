@@ -1,24 +1,27 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Shared constants and identifiers for the CNC Toolpath addon (v2.2)."""
 
-ADDON_VERSION = "2.2.1"
+ADDON_VERSION = "2.3.0"
 PANEL_CATEGORY = "CNC Toolpath"
 PANEL_LABEL = "CNC Toolpath"
 
 # Material name suffixes (kept stable for backwards compatibility with existing scenes)
 POCKET_MAT_SUFFIX = "_刀路"
+FLAT_MAT_SUFFIX = "_平面"
 SIDEWALL_MAT_SUFFIX = "_竖纹"
 FILLET_MAT_SUFFIX = "_圆角"
 CHAMFER_MAT_SUFFIX = "_倒角"
 
 # Custom properties stored on derived materials
-PROP_MAT_KIND = "cnc_toolpath_kind"          # "POCKET", "SIDEWALL", "FILLET", or "CHAMFER"
+PROP_MAT_KIND = "cnc_toolpath_kind"          # "POCKET", "FLAT", "SIDEWALL", "FILLET", or "CHAMFER"
 PROP_BASE_MAT = "cnc_toolpath_base_mat"      # Original base material name
-PROP_OWNER_OBJ = "cnc_toolpath_owner_obj"    # Owning object name (for multi-object base mat sharing)
+PROP_OWNER_OBJ = "cnc_toolpath_owner_obj"    # Owning object name (ensures per-object setting isolation)
 
 # UV Layer names (non-destructive: leaves user's existing UVMap untouched)
 UV_POCKET_DF = "CNC_Pocket_DF_UV"
 UV_POCKET_LOCAL = "CNC_Pocket_LocalXY"
+UV_FLAT_DF = "CNC_Flat_DF_UV"
+UV_FLAT_LOCAL = "CNC_Flat_LocalXY"
 UV_SIDEWALL = "CNC_Sidewall_UV"
 UV_FILLET = "CNC_Fillet_UV"
 UV_CHAMFER = "CNC_Chamfer_UV"

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Clean, tabbed, multi-language (EN/ZH/JA) 3D Viewport N-Panel UI for CNC Toolpath v2.2."""
+"""Clean, 5-surface per-object, multi-language (EN/ZH/JA) 3D Viewport N-Panel UI for CNC Toolpath v2.3."""
 
 import bpy
 
@@ -17,20 +17,21 @@ from .constants import (
 )
 from .geometry_chamfer import get_chamfer_material_indices
 from .geometry_fillet import get_fillet_material_indices
-from .geometry_pocket import get_pocket_material_indices
+from .geometry_pocket import get_flat_material_indices, get_pocket_material_indices
 from .geometry_sidewall import get_sidewall_material_indices
 from .translations import tr
 
 
 def _surface_flags(obj):
     if obj is None or obj.type != "MESH":
-        return False, False, False, False
+        return False, False, False, False, False
     op = obj.cnc_toolpath
     has_p = bool(get_pocket_material_indices(obj)) and (op.pocket_face_count > 0 or op.pocket_df_valid)
+    has_fl = bool(get_flat_material_indices(obj)) and (op.flat_face_count > 0 or op.flat_df_valid)
     has_s = bool(get_sidewall_material_indices(obj)) and (op.sidewall_face_count > 0 or op.sidewall_uv_valid)
     has_f = bool(get_fillet_material_indices(obj)) and (op.fillet_face_count > 0 or op.fillet_uv_valid)
     has_c = bool(get_chamfer_material_indices(obj)) and (op.chamfer_face_count > 0 or op.chamfer_uv_valid)
-    return has_p, has_s, has_f, has_c
+    return has_p, has_fl, has_s, has_f, has_c
 
 
 class CNC_PT_main_panel(bpy.types.Panel):
@@ -40,12 +41,57 @@ class CNC_PT_main_panel(bpy.types.Panel):
     bl_region_type = "UI"
     bl_category = PANEL_CATEGORY
 
-    def _draw_pocket_tab(self, layout, scene, obj, has_p):
-        sp = scene.cnc_toolpath
+    def _draw_planar_tab(self, layout, obj, has_assigned, is_flat=False):
+        """Shared UI drawer for Pocket (`凹腔`) and Flat (`平面`) — 100% per-object parameters."""
         op = obj.cnc_toolpath
 
-        if has_p:
-            status_txt = f"{tr('Ready')} · {op.pocket_face_count} {tr('Faces')} / {op.pocket_group_count} {tr('Groups')}"
+        if is_flat:
+            fc = op.flat_face_count
+            gc = op.flat_group_count
+            mode_prop = "flat_mode"
+            angle_prop = "flat_parallel_angle"
+            sx_prop = "flat_spiral_offset_x"
+            sy_prop = "flat_spiral_offset_y"
+            diam_prop = "flat_cutter_diameter_mm"
+            fp_prop = "flat_feed_pitch_mm"
+            tr_prop = "flat_trailing_crosshatch"
+            step_prop = "flat_stepover_mm"
+            sc_prop = "flat_scallop_height_um"
+            bl_prop = "flat_cutter_bluntness"
+            cs_prop = "flat_corner_smooth_mm"
+            fa_prop = "flat_feed_arc_strength"
+            fz_prop = "flat_feed_per_tooth_mm"
+            re_prop = "flat_realism"
+            jm_prop = "flat_junction_mark_strength"
+            ns_prop = "flat_normal_strength"
+            an_prop = "flat_anisotropy"
+            res_prop = "flat_group_resolution"
+        else:
+            fc = op.pocket_face_count
+            gc = op.pocket_group_count
+            mode_prop = "pocket_mode"
+            angle_prop = "parallel_angle"
+            sx_prop = "spiral_offset_x"
+            sy_prop = "spiral_offset_y"
+            diam_prop = "cutter_diameter_mm"
+            fp_prop = "feed_pitch_mm"
+            tr_prop = "trailing_crosshatch"
+            step_prop = "stepover_mm"
+            sc_prop = "scallop_height_um"
+            bl_prop = "cutter_bluntness"
+            cs_prop = "corner_smooth_mm"
+            fa_prop = "feed_arc_strength"
+            fz_prop = "feed_per_tooth_mm"
+            re_prop = "realism"
+            jm_prop = "junction_mark_strength"
+            ns_prop = "normal_strength"
+            an_prop = "pocket_anisotropy"
+            res_prop = "group_resolution"
+
+        cur_mode = getattr(op, mode_prop)
+
+        if has_assigned:
+            status_txt = f"{tr('Ready')} · {fc} {tr('Faces')} / {gc} {tr('Groups')}"
             layout.label(text=status_txt, icon="CHECKMARK")
         else:
             layout.label(text="Not assigned on active object yet (assign in Edit Mode)", icon="INFO")
@@ -53,53 +99,53 @@ class CNC_PT_main_panel(bpy.types.Panel):
         # 1. Strategy
         b_strat = layout.box()
         b_strat.label(text="Toolpath Strategy", icon="CURVE_PATH")
-        b_strat.prop(op, "pocket_mode", text="")
-        if op.pocket_mode == POCKET_MODE_PARALLEL:
-            b_strat.prop(op, "parallel_angle")
-        elif op.pocket_mode == POCKET_MODE_SPIRAL:
+        b_strat.prop(op, mode_prop, text="")
+        if cur_mode == POCKET_MODE_PARALLEL:
+            b_strat.prop(op, angle_prop)
+        elif cur_mode == POCKET_MODE_SPIRAL:
             col = b_strat.column(align=True)
-            col.prop(op, "spiral_offset_x")
-            col.prop(op, "spiral_offset_y")
+            col.prop(op, sx_prop)
+            col.prop(op, sy_prop)
             b_strat.label(text="Auto Center + Offset · Counter-Clockwise", icon="INFO")
-        elif op.pocket_mode == POCKET_MODE_FACE_MILL:
+        elif cur_mode == POCKET_MODE_FACE_MILL:
             col = b_strat.column(align=True)
-            col.prop(op, "parallel_angle")
-            col.prop(op, "cutter_diameter_mm")
-            col.prop(op, "feed_pitch_mm")
-            col.prop(op, "trailing_crosshatch")
-        elif op.pocket_mode == POCKET_MODE_TROCHOIDAL:
+            col.prop(op, angle_prop)
+            col.prop(op, diam_prop)
+            col.prop(op, fp_prop)
+            col.prop(op, tr_prop)
+        elif cur_mode == POCKET_MODE_TROCHOIDAL:
             col = b_strat.column(align=True)
-            col.prop(op, "parallel_angle")
-            col.prop(op, "cutter_diameter_mm")
+            col.prop(op, angle_prop)
+            col.prop(op, diam_prop)
 
         # 2. Primary Profile
         b_prof = layout.box()
         b_prof.label(text="Primary Profile", icon="MOD_WAVE")
         col = b_prof.column(align=True)
-        col.prop(sp, "stepover_mm")
-        col.prop(sp, "scallop_height_um")
-        col.prop(sp, "cutter_bluntness")
-        if op.pocket_mode == POCKET_MODE_CONTOUR:
-            col.prop(sp, "corner_smooth_mm")
+        col.prop(op, step_prop)
+        col.prop(op, sc_prop)
+        col.prop(op, bl_prop)
+        if cur_mode == POCKET_MODE_CONTOUR:
+            col.prop(op, cs_prop)
 
         # 3. Bottom Feed Arcs & Micro Detail
         b_feed = layout.box()
         b_feed.label(text="Feed Arcs & Micro Detail", icon="FORCE_VORTEX")
         col = b_feed.column(align=True)
-        col.prop(sp, "feed_arc_strength")
-        col.prop(sp, "feed_per_tooth_mm")
-        col.prop(sp, "realism")
-        if op.pocket_mode == POCKET_MODE_CONTOUR:
-            col.prop(sp, "junction_mark_strength")
+        col.prop(op, fa_prop)
+        col.prop(op, fz_prop)
+        col.prop(op, re_prop)
+        if cur_mode == POCKET_MODE_CONTOUR:
+            col.prop(op, jm_prop)
 
         # 4. Shading & Bake Quality
         b_opt = layout.box()
         b_opt.label(text="Shading & Bake Quality", icon="SHADING_RENDERED")
         col = b_opt.column(align=True)
-        col.prop(sp, "normal_strength")
-        col.prop(sp, "pocket_anisotropy")
+        col.prop(op, ns_prop)
+        col.prop(op, an_prop)
         col.separator(factor=0.4)
-        col.prop(sp, "group_resolution")
+        col.prop(op, res_prop)
 
     def _draw_sidewall_tab(self, layout, obj, has_s):
         op = obj.cnc_toolpath
@@ -210,16 +256,21 @@ class CNC_PT_main_panel(bpy.types.Panel):
         obj = context.active_object
 
         # ------------------------------------------------------------------
-        # 1. Context-Aware Quick Action Bar
+        # 1. Context-Aware Quick Action Bar (5 independent surface types)
         # ------------------------------------------------------------------
         box_act = layout.box()
         if context.mode == "EDIT_MESH":
             box_act.label(text="Edit Mode — Assign Faces", icon="EDITMODE_HLT")
-            grid = box_act.grid_flow(row_major=True, columns=2, even_columns=True, even_rows=True, align=True)
-            grid.operator("cnc_toolpath.assign_pocket", text="Pocket", icon="MESH_GRID")
-            grid.operator("cnc_toolpath.assign_sidewall", text="Sidewall", icon="MOD_ARRAY")
-            grid.operator("cnc_toolpath.assign_fillet", text="Fillet", icon="SPHERECURVE")
-            grid.operator("cnc_toolpath.assign_chamfer", text="Chamfer", icon="MOD_BEVEL")
+            row_a1 = box_act.row(align=True)
+            row_a1.scale_y = 1.1
+            row_a1.operator("cnc_toolpath.assign_pocket", text="Pocket", icon="MESH_GRID")
+            row_a1.operator("cnc_toolpath.assign_flat", text="Flat Face", icon="MESH_PLANE")
+
+            row_a2 = box_act.row(align=True)
+            row_a2.scale_y = 1.05
+            row_a2.operator("cnc_toolpath.assign_sidewall", text="Sidewall", icon="MOD_ARRAY")
+            row_a2.operator("cnc_toolpath.assign_fillet", text="Fillet", icon="SPHERECURVE")
+            row_a2.operator("cnc_toolpath.assign_chamfer", text="Chamfer", icon="MOD_BEVEL")
 
             box_act.separator(factor=0.3)
             box_act.label(text="Smart Select", icon="RESTRICT_SELECT_OFF")
@@ -251,25 +302,35 @@ class CNC_PT_main_panel(bpy.types.Panel):
         row_p.operator("cnc_toolpath.delete_preset", text="", icon="REMOVE")
 
         # ------------------------------------------------------------------
-        # 3. 4-Surface Tabbed Parameter Inspector
+        # 3. 5-Surface Per-Object Parameter Inspector (2 clean tab rows)
         # ------------------------------------------------------------------
         if obj is None or obj.type != "MESH":
             box_msg = layout.box()
             box_msg.label(text="Select a mesh object to inspect or edit CNC parameters", icon="INFO")
             return
 
-        has_p, has_s, has_f, has_c = _surface_flags(obj)
+        has_p, has_fl, has_s, has_f, has_c = _surface_flags(obj)
 
         header = layout.row(align=True)
         header.label(text=f"{tr('Active Object')}: {obj.name}", icon="MESH_DATA")
 
-        tabs = layout.row(align=True)
-        tabs.scale_y = 1.15
-        tabs.prop(sp, "active_ui_tab", expand=True)
+        col_tabs = layout.column(align=True)
+        r_t1 = col_tabs.row(align=True)
+        r_t1.scale_y = 1.12
+        r_t1.prop_enum(sp, "active_ui_tab", "POCKET")
+        r_t1.prop_enum(sp, "active_ui_tab", "FLAT")
+
+        r_t2 = col_tabs.row(align=True)
+        r_t2.scale_y = 1.08
+        r_t2.prop_enum(sp, "active_ui_tab", "SIDEWALL")
+        r_t2.prop_enum(sp, "active_ui_tab", "FILLET")
+        r_t2.prop_enum(sp, "active_ui_tab", "CHAMFER")
 
         tab = sp.active_ui_tab
         if tab == "POCKET":
-            self._draw_pocket_tab(layout, scene, obj, has_p)
+            self._draw_planar_tab(layout, obj, has_p, is_flat=False)
+        elif tab == "FLAT":
+            self._draw_planar_tab(layout, obj, has_fl, is_flat=True)
         elif tab == "SIDEWALL":
             self._draw_sidewall_tab(layout, obj, has_s)
         elif tab == "FILLET":
@@ -296,6 +357,7 @@ class CNC_PT_object_status(bpy.types.Panel):
             o for o in scene.objects
             if o.type == "MESH" and (
                 get_pocket_material_indices(o)
+                or get_flat_material_indices(o)
                 or get_sidewall_material_indices(o)
                 or get_fillet_material_indices(o)
                 or get_chamfer_material_indices(o)
@@ -322,13 +384,15 @@ class CNC_PT_object_status(bpy.types.Panel):
             tags = []
             if op_i.pocket_face_count > 0:
                 tags.append(f"{tr('Pocket')}:{op_i.pocket_face_count}")
+            if op_i.flat_face_count > 0:
+                tags.append(f"{tr('Flat Face')}:{op_i.flat_face_count}")
             if op_i.sidewall_face_count > 0:
                 tags.append(f"{tr('Sidewall')}:{op_i.sidewall_face_count}")
             if op_i.fillet_face_count > 0:
                 tags.append(f"{tr('Fillet')}:{op_i.fillet_face_count}")
             if op_i.chamfer_face_count > 0:
                 tags.append(f"{tr('Chamfer')}:{op_i.chamfer_face_count}")
-            box_o.label(text="  |  ".join(tags) if tags else tr("Needs Update"))
+            box_o.label(text=" | ".join(tags) if tags else tr("Needs Update"))
 
 
 class CNC_PT_system_settings(bpy.types.Panel):

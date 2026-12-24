@@ -46,6 +46,7 @@ from .constants import (
     DEFAULT_TRAILING_CROSSHATCH,
     FILLET_MAT_SUFFIX,
     FILLET_MODE_INDEX,
+    FLAT_MAT_SUFFIX,
     NG_CHAMFER_NAME,
     NG_FILLET_NAME,
     NG_POCKET_NAME,
@@ -88,13 +89,15 @@ from .constants import (
     SIDEWALL_MAT_SUFFIX,
     UV_CHAMFER,
     UV_FILLET,
+    UV_FLAT_DF,
+    UV_FLAT_LOCAL,
     UV_POCKET_DF,
     UV_POCKET_LOCAL,
     UV_SIDEWALL,
 )
 from .geometry_chamfer import is_chamfer_material
 from .geometry_fillet import is_fillet_material
-from .geometry_pocket import is_pocket_material
+from .geometry_pocket import is_flat_material, is_pocket_material
 from .geometry_sidewall import is_sidewall_material
 
 
@@ -2009,7 +2012,7 @@ def get_base_material(mat):
         if bm is not None:
             return bm
     name = mat.name
-    for suffix in (POCKET_MAT_SUFFIX, SIDEWALL_MAT_SUFFIX, FILLET_MAT_SUFFIX, CHAMFER_MAT_SUFFIX):
+    for suffix in (POCKET_MAT_SUFFIX, FLAT_MAT_SUFFIX, SIDEWALL_MAT_SUFFIX, FILLET_MAT_SUFFIX, CHAMFER_MAT_SUFFIX):
         idx = name.find(suffix)
         if idx > 0:
             candidate = bpy.data.materials.get(name[:idx])
@@ -2319,8 +2322,8 @@ def _get_or_create_group_per_normal(nt, bsdf, ng, grp_name, grp_role, norm_socke
     return grp
 
 
-def _inject_pocket_nodes(mat, obj, scene, df_image=None):
-    """Inject the `CNC 凹腔刀路法线` v2.2 network into ALL active BSDFs of mat (preserving per-BSDF Normal trees)."""
+def _inject_pocket_nodes(mat, obj, scene, df_image=None, kind="POCKET"):
+    """Inject the shared `CNC 凹腔刀路法线` network for either POCKET (`_刀路`) or FLAT (`_平面`)."""
     nt = _ensure_material_node_tree(mat)
     nodes = nt.nodes
     links = nt.links
@@ -2328,21 +2331,27 @@ def _inject_pocket_nodes(mat, obj, scene, df_image=None):
     primary = bsdfs[0]
     bx, by = primary.location.x, primary.location.y
 
+    is_flat = (kind == "FLAT")
+    uv_df_name = UV_FLAT_DF if is_flat else UV_POCKET_DF
+    uv_local_name = UV_FLAT_LOCAL if is_flat else UV_POCKET_LOCAL
+    img_prefix = "CNC_FLAT_DF_" if is_flat else "CNC_DF_"
+    lbl_prefix = "平面" if is_flat else "凹腔"
+
     uv_df = nodes.new("ShaderNodeUVMap")
-    uv_df.uv_map = UV_POCKET_DF
-    uv_df.label = "凹腔距离场 UV"
+    uv_df.uv_map = uv_df_name
+    uv_df.label = f"{lbl_prefix}距离场 UV"
     uv_df.location = (bx - 1180, by - 100)
     uv_df[NODE_TAG_PROP] = ROLE_POCKET_DF_UV
 
     tex_df = nodes.new("ShaderNodeTexImage")
-    tex_df.label = "CNC 距离场贴图 (主)"
+    tex_df.label = f"CNC {lbl_prefix}距离场贴图 (主)"
     tex_df.interpolation = "Cubic"
     tex_df.extension = "EXTEND"
     tex_df.location = (bx - 920, by + 120)
     tex_df[NODE_TAG_PROP] = ROLE_POCKET_DF_IMG
     if df_image is None and obj is not None:
-        img_name = obj.cnc_toolpath.pocket_df_image_name
-        df_image = bpy.data.images.get(img_name) if img_name else bpy.data.images.get(f"CNC_DF_{obj.name}")
+        img_name = obj.cnc_toolpath.flat_df_image_name if is_flat else obj.cnc_toolpath.pocket_df_image_name
+        df_image = bpy.data.images.get(img_name) if img_name else bpy.data.images.get(f"{img_prefix}{obj.name}")
     if df_image is not None:
         df_image.alpha_mode = "CHANNEL_PACKED"
         tex_df.image = df_image
@@ -2355,7 +2364,7 @@ def _inject_pocket_nodes(mat, obj, scene, df_image=None):
     links.new(uv_df.outputs["UV"], uv_aux_add.inputs[0])
 
     tex_df_aux = nodes.new("ShaderNodeTexImage")
-    tex_df_aux.label = "CNC 距离场贴图 (弧长/遮罩)"
+    tex_df_aux.label = f"CNC {lbl_prefix}距离场贴图 (弧长/遮罩)"
     tex_df_aux.interpolation = "Linear"
     tex_df_aux.extension = "EXTEND"
     tex_df_aux.location = (bx - 920, by - 160)
@@ -2365,15 +2374,15 @@ def _inject_pocket_nodes(mat, obj, scene, df_image=None):
     links.new(uv_aux_add.outputs["Vector"], tex_df_aux.inputs["Vector"])
 
     uv_local = nodes.new("ShaderNodeUVMap")
-    uv_local.uv_map = UV_POCKET_LOCAL
-    uv_local.label = "凹腔局部平面坐标"
+    uv_local.uv_map = uv_local_name
+    uv_local.label = f"{lbl_prefix}局部平面坐标"
     uv_local.location = (bx - 920, by - 440)
     uv_local[NODE_TAG_PROP] = ROLE_POCKET_LOCAL_UV
 
     tan_local = nodes.new("ShaderNodeTangent")
     tan_local.direction_type = "UV_MAP"
-    tan_local.uv_map = UV_POCKET_LOCAL
-    tan_local.label = "凹腔局部平面切线"
+    tan_local.uv_map = uv_local_name
+    tan_local.label = f"{lbl_prefix}局部平面切线"
     tan_local.location = (bx - 920, by - 600)
     tan_local[NODE_TAG_PROP] = ROLE_POCKET_TANGENT
 
@@ -2394,7 +2403,7 @@ def _inject_pocket_nodes(mat, obj, scene, df_image=None):
             nt, bsdf, ng, NG_POCKET_NAME, ROLE_POCKET_GROUP, "基础法线",
             geom.outputs["Normal"], extra_links, norm_cache, y_offset=-idx * 40,
         )
-        _apply_pocket_values_to_node(grp, obj, scene)
+        _apply_pocket_values_to_node(grp, obj, scene, kind=kind)
         _wire_bsdf_outputs(
             nt,
             bsdf,
@@ -2571,22 +2580,38 @@ def _set_input_if_exists(node, name, val):
         sock.default_value = val
 
 
-def _apply_pocket_values_to_node(grp_node, obj, scene):
-    if grp_node is None:
+def _apply_pocket_values_to_node(grp_node, obj, scene=None, kind="POCKET"):
+    """Push per-object planar settings (either POCKET or FLAT) onto the shared planar node group."""
+    if grp_node is None or obj is None or not hasattr(obj, "cnc_toolpath"):
         return
-    if scene is not None and hasattr(scene, "cnc_toolpath"):
-        sp = scene.cnc_toolpath
-        _set_input_if_exists(grp_node, "刀路间距 (毫米)", sp.stepover_mm)
-        _set_input_if_exists(grp_node, "残留峰高 (微米)", sp.scallop_height_um)
-        _set_input_if_exists(grp_node, "法线强度", sp.normal_strength)
-        _set_input_if_exists(grp_node, "刀具截面圆钝度", sp.cutter_bluntness)
-        _set_input_if_exists(grp_node, "刀纹写实度", sp.realism)
-        _set_input_if_exists(grp_node, "刀纹各向异性", sp.pocket_anisotropy)
-        _set_input_if_exists(grp_node, "底刃进给弧纹", sp.feed_arc_strength)
-        _set_input_if_exists(grp_node, "进给/转速比 (毫米/齿)", sp.feed_per_tooth_mm)
-        _set_input_if_exists(grp_node, "交汇接刀痕", sp.junction_mark_strength)
-    if obj is not None and hasattr(obj, "cnc_toolpath"):
-        op = obj.cnc_toolpath
+    op = obj.cnc_toolpath
+    if kind == "FLAT":
+        _set_input_if_exists(grp_node, "刀路间距 (毫米)", op.flat_stepover_mm)
+        _set_input_if_exists(grp_node, "残留峰高 (微米)", op.flat_scallop_height_um)
+        _set_input_if_exists(grp_node, "法线强度", op.flat_normal_strength)
+        _set_input_if_exists(grp_node, "刀具截面圆钝度", op.flat_cutter_bluntness)
+        _set_input_if_exists(grp_node, "刀纹写实度", op.flat_realism)
+        _set_input_if_exists(grp_node, "刀纹各向异性", op.flat_anisotropy)
+        _set_input_if_exists(grp_node, "底刃进给弧纹", op.flat_feed_arc_strength)
+        _set_input_if_exists(grp_node, "进给/转速比 (毫米/齿)", op.flat_feed_per_tooth_mm)
+        _set_input_if_exists(grp_node, "交汇接刀痕", op.flat_junction_mark_strength)
+        _set_input_if_exists(grp_node, "凹腔模式", POCKET_MODE_INDEX.get(op.flat_mode, 0.0))
+        _set_input_if_exists(grp_node, "方向角度 (度)", op.flat_parallel_angle)
+        _set_input_if_exists(grp_node, "中心 X 偏移 (毫米)", op.flat_spiral_offset_x)
+        _set_input_if_exists(grp_node, "中心 Y 偏移 (毫米)", op.flat_spiral_offset_y)
+        _set_input_if_exists(grp_node, "刀具直径 (毫米)", op.flat_cutter_diameter_mm)
+        _set_input_if_exists(grp_node, "每转进给 (毫米)", op.flat_feed_pitch_mm)
+        _set_input_if_exists(grp_node, "后刀面交叉", op.flat_trailing_crosshatch)
+    else:
+        _set_input_if_exists(grp_node, "刀路间距 (毫米)", op.stepover_mm)
+        _set_input_if_exists(grp_node, "残留峰高 (微米)", op.scallop_height_um)
+        _set_input_if_exists(grp_node, "法线强度", op.normal_strength)
+        _set_input_if_exists(grp_node, "刀具截面圆钝度", op.cutter_bluntness)
+        _set_input_if_exists(grp_node, "刀纹写实度", op.realism)
+        _set_input_if_exists(grp_node, "刀纹各向异性", op.pocket_anisotropy)
+        _set_input_if_exists(grp_node, "底刃进给弧纹", op.feed_arc_strength)
+        _set_input_if_exists(grp_node, "进给/转速比 (毫米/齿)", op.feed_per_tooth_mm)
+        _set_input_if_exists(grp_node, "交汇接刀痕", op.junction_mark_strength)
         _set_input_if_exists(grp_node, "凹腔模式", POCKET_MODE_INDEX.get(op.pocket_mode, 0.0))
         _set_input_if_exists(grp_node, "方向角度 (度)", op.parallel_angle)
         _set_input_if_exists(grp_node, "中心 X 偏移 (毫米)", op.spiral_offset_x)
@@ -2644,15 +2669,43 @@ def _apply_chamfer_values_to_node(grp_node, obj):
 def is_any_cnc_material(mat):
     return (
         is_pocket_material(mat)
+        or is_flat_material(mat)
         or is_sidewall_material(mat)
         or is_fillet_material(mat)
         or is_chamfer_material(mat)
     )
 
 
+def _material_used_by_other_object(mat, obj):
+    if mat is None or mat.users == 0:
+        return False
+    for other in bpy.data.objects:
+        if other == obj or other.type != "MESH" or other.data == obj.data:
+            continue
+        if any(s.material == mat for s in other.material_slots):
+            return True
+    return False
+
+
+def _ensure_unique_object_slot_material(obj, slot):
+    """Ensure a CNC derived material on obj is NOT shared with another mesh object (e.g. after Shift+D)."""
+    m = slot.material
+    if m is None:
+        return None
+    if _material_used_by_other_object(m, obj):
+        m_copy = m.copy()
+        m_copy[PROP_OWNER_OBJ] = obj.name
+        slot.material = m_copy
+        return m_copy
+    if not m.get(PROP_OWNER_OBJ):
+        m[PROP_OWNER_OBJ] = obj.name
+    return m
+
+
 def get_or_create_derived_material(obj, base_mat, kind, scene, df_image=None):
     suffix_map = {
         "POCKET": POCKET_MAT_SUFFIX,
+        "FLAT": FLAT_MAT_SUFFIX,
         "SIDEWALL": SIDEWALL_MAT_SUFFIX,
         "FILLET": FILLET_MAT_SUFFIX,
         "CHAMFER": CHAMFER_MAT_SUFFIX,
@@ -2664,8 +2717,8 @@ def get_or_create_derived_material(obj, base_mat, kind, scene, df_image=None):
         if m is None:
             continue
         if m.get(PROP_MAT_KIND) == kind and m.get(PROP_BASE_MAT) == base_mat.name:
-            owner = m.get(PROP_OWNER_OBJ)
-            if not owner or owner == obj.name:
+            m = _ensure_unique_object_slot_material(obj, slot)
+            if m is not None:
                 m[PROP_OWNER_OBJ] = obj.name
                 return m
 
@@ -2673,12 +2726,9 @@ def get_or_create_derived_material(obj, base_mat, kind, scene, df_image=None):
     existing = bpy.data.materials.get(clean_name)
     if existing is not None:
         owner = existing.get(PROP_OWNER_OBJ)
-        if owner == obj.name:
+        used_by_other = _material_used_by_other_object(existing, obj)
+        if owner == obj.name and not used_by_other:
             return existing
-        used_by_other = any(
-            o != obj and o.type == "MESH" and any(s.material == existing for s in o.material_slots)
-            for o in bpy.data.objects
-        )
         if not used_by_other and existing.get(PROP_BASE_MAT, base_mat.name) == base_mat.name:
             mat = existing
         else:
@@ -2699,6 +2749,8 @@ def sync_derived_material(mat, obj, scene, df_image=None):
     if kind is None:
         if is_pocket_material(mat):
             kind = "POCKET"
+        elif is_flat_material(mat):
+            kind = "FLAT"
         elif is_sidewall_material(mat):
             kind = "SIDEWALL"
         elif is_fillet_material(mat):
@@ -2718,7 +2770,9 @@ def sync_derived_material(mat, obj, scene, df_image=None):
 
     _copy_node_tree_from_base(base_mat, mat)
     if kind == "POCKET":
-        _inject_pocket_nodes(mat, obj, scene, df_image=df_image)
+        _inject_pocket_nodes(mat, obj, scene, df_image=df_image, kind="POCKET")
+    elif kind == "FLAT":
+        _inject_pocket_nodes(mat, obj, scene, df_image=df_image, kind="FLAT")
     elif kind == "SIDEWALL":
         _inject_sidewall_nodes(mat, obj)
     elif kind == "FILLET":
@@ -2728,13 +2782,15 @@ def sync_derived_material(mat, obj, scene, df_image=None):
     return True
 
 
-def update_pocket_material_image(obj, df_image, scene):
+def _update_planar_material_image(obj, df_image, scene, kind="POCKET"):
     if obj is None or obj.type != "MESH":
         return
+    is_flat = (kind == "FLAT")
+    pred = is_flat_material if is_flat else is_pocket_material
     for slot in obj.material_slots:
-        m = slot.material
-        if not is_pocket_material(m):
+        if not pred(slot.material):
             continue
+        m = _ensure_unique_object_slot_material(obj, slot)
         nt = _ensure_material_node_tree(m)
         tex = _find_tagged_node(nt, ROLE_POCKET_DF_IMG)
         tex_aux = _find_tagged_node(nt, ROLE_POCKET_DF_IMG_AUX)
@@ -2755,43 +2811,48 @@ def update_pocket_material_image(obj, df_image, scene):
                 tex.image = df_image
                 tex_aux.image = df_image
             for g in grps:
-                _apply_pocket_values_to_node(g, obj, scene)
+                _apply_pocket_values_to_node(g, obj, scene, kind=kind)
 
 
-def push_scene_pocket_params(scene):
-    if scene is None:
-        return
-    for obj in scene.objects:
-        if obj.type != "MESH":
-            continue
-        for slot in obj.material_slots:
-            m = slot.material
-            if not is_pocket_material(m):
-                continue
-            nt = _ensure_material_node_tree(m)
-            for grp in _find_all_tagged_nodes(nt, ROLE_POCKET_GROUP):
-                _apply_pocket_values_to_node(grp, obj, scene)
+def update_pocket_material_image(obj, df_image, scene):
+    _update_planar_material_image(obj, df_image, scene, kind="POCKET")
 
 
-def push_object_pocket_params(obj, scene):
+def update_flat_material_image(obj, df_image, scene):
+    _update_planar_material_image(obj, df_image, scene, kind="FLAT")
+
+
+def push_object_pocket_params(obj, scene=None):
     if obj is None or obj.type != "MESH":
         return
     for slot in obj.material_slots:
-        m = slot.material
-        if not is_pocket_material(m):
+        if not is_pocket_material(slot.material):
             continue
+        m = _ensure_unique_object_slot_material(obj, slot)
         nt = _ensure_material_node_tree(m)
         for grp in _find_all_tagged_nodes(nt, ROLE_POCKET_GROUP):
-            _apply_pocket_values_to_node(grp, obj, scene)
+            _apply_pocket_values_to_node(grp, obj, scene, kind="POCKET")
+
+
+def push_object_flat_params(obj, scene=None):
+    if obj is None or obj.type != "MESH":
+        return
+    for slot in obj.material_slots:
+        if not is_flat_material(slot.material):
+            continue
+        m = _ensure_unique_object_slot_material(obj, slot)
+        nt = _ensure_material_node_tree(m)
+        for grp in _find_all_tagged_nodes(nt, ROLE_POCKET_GROUP):
+            _apply_pocket_values_to_node(grp, obj, scene, kind="FLAT")
 
 
 def push_object_sidewall_params(obj):
     if obj is None or obj.type != "MESH":
         return
     for slot in obj.material_slots:
-        m = slot.material
-        if not is_sidewall_material(m):
+        if not is_sidewall_material(slot.material):
             continue
+        m = _ensure_unique_object_slot_material(obj, slot)
         nt = _ensure_material_node_tree(m)
         for grp in _find_all_tagged_nodes(nt, ROLE_SIDEWALL_GROUP):
             _apply_sidewall_values_to_node(grp, obj)
@@ -2801,9 +2862,9 @@ def push_object_fillet_params(obj):
     if obj is None or obj.type != "MESH":
         return
     for slot in obj.material_slots:
-        m = slot.material
-        if not is_fillet_material(m):
+        if not is_fillet_material(slot.material):
             continue
+        m = _ensure_unique_object_slot_material(obj, slot)
         nt = _ensure_material_node_tree(m)
         for grp in _find_all_tagged_nodes(nt, ROLE_FILLET_GROUP):
             _apply_fillet_values_to_node(grp, obj)
@@ -2813,9 +2874,17 @@ def push_object_chamfer_params(obj):
     if obj is None or obj.type != "MESH":
         return
     for slot in obj.material_slots:
-        m = slot.material
-        if not is_chamfer_material(m):
+        if not is_chamfer_material(slot.material):
             continue
+        m = _ensure_unique_object_slot_material(obj, slot)
         nt = _ensure_material_node_tree(m)
         for grp in _find_all_tagged_nodes(nt, ROLE_CHAMFER_GROUP):
             _apply_chamfer_values_to_node(grp, obj)
+
+
+def push_all_object_params(obj, scene=None):
+    push_object_pocket_params(obj, scene)
+    push_object_flat_params(obj, scene)
+    push_object_sidewall_params(obj)
+    push_object_fillet_params(obj)
+    push_object_chamfer_params(obj)
