@@ -1,0 +1,62 @@
+# CNC Toolpath Generator for Blender 5.2 LTS
+
+![CNC Toolpath Generator Showcase](CNC_machining_marks.jpg)
+
+A physically grounded procedural CNC machining toolmark generator addon for **Blender 5.2 LTS** (Cycles & EEVEE), featuring exact 2D Signed Distance Field (SDF) contour baking, non-circular cycloidal bottom-cutter feed arcs, per-island harmonic ribbon unwrapping, non-destructive BSDF blending, and native **English / 简体中文 / 日本語** UI localization.
+
+一款面向 **Blender 5.2 LTS** 的物理级 CNC 机加工刀纹生成插件。通过亚像素 2D 距离场烘焙、真实非正圆次摆线底刃进给弧纹、调和条带展开与无损着色器叠加，快速还原铝件/金属件在精铣、飞刀面铣、摆线开粗、侧壁、圆角与倒角等工艺下的真实金属切削质感。
+
+---
+
+## Features / 核心特性
+
+- **5 Independent Per-Object Surface Types / 五大独立单物体加工类型**
+  - **Pocket (`凹腔` / `_刀路`)** & **Flat Face (`平面` / `_平面`)**: Separate UV maps and EXR distance-field caches so inner recessed pockets and outer planar faces run independent strategies on the same mesh. Supports **5 real-world milling modes**:
+    - `Contour Offset` (沿边轮廓)
+    - `Parallel Finish` (平行往复)
+    - `Continuous Spiral` (连续螺旋)
+    - `Face Mill` (面铣飞刀 + 后刀面交叉网纹)
+    - `Trochoidal HSM` (摆线动态开粗)
+  - **Sidewall (`侧壁` / `_竖纹`)**: Per-island SVD auto-detection of the exact spindle axis (`Auto (Pocket Axis)` + manual `±X/±Y/±Z`), world-space orthogonal tangent projection (zero MikkTSpace corner flips), macro contour facets, helical peripheral flute marks, and Z-level step-down witness lines.
+  - **Fillet (`圆角` / `_圆角`)**: Two-rail harmonic Laplace unwrapping on triangulated CAD meshes with `Ball-Nose Flowline` (球刀等高流线) and `Form Radius Cutter` (成型圆角刀) modes.
+  - **Chamfer (`倒角` / `_倒角`)**: `Single-Pass Chamfer` (45° helical flute marks + longitudinal edge witness grooves) and `Multi-Pass Stepped` modes.
+- **Physically Grounded Toolmark Optics / 物理级微观刀纹与光学**
+  - True non-circular **cycloidal bottom-cutter feed arcs** controlled by `Feed / RPM (mm/tooth)` across all 5 planar modes.
+  - Independent `Junction Mark` (交汇接刀痕) control strictly confined to converging medial axes.
+  - **Non-destructive Universal BSDF Sync**: Works with **Metallic BSDF**, **Principled BSDF**, **Glossy BSDF**, and multi-BSDF `Mix Shader` trees while preserving pre-linked Normal/Bump maps, CurveMappings, hemisphere-aligned Tangents, Screen-blended Anisotropy, and strictly zero-mean symmetric Roughness blending.
+- **Per-Object Isolation & Custom Presets / 单物体隔离与自定义预设**
+  - Surfaces of the same type on the same object share parameters across multiple material slots, while different objects (including `Shift+D` duplicates) stay completely isolated.
+  - Built-in machining presets plus persistent custom JSON preset Save (`+`) / Delete (`-`).
+- **Native Trilingual UI / 原生中·英·日三语联动**
+  - Automatically follows Blender `Preferences > Interface > Language` (`en_US`, `zh_HANS`, `ja_JP`).
+
+---
+
+## Installation / 安装方法
+
+1. Download the latest `cnc_toolpath_vX.Y.Z.zip` package from the [Releases](../../releases) page.
+2. In **Blender 5.2 LTS**, open **Edit → Preferences → Add-ons** (编辑 → 偏好设置 → 插件).
+3. Click the top-right dropdown **Install from Disk...** (从磁盘安装…) and select the downloaded `.zip` archive.
+4. Enable **Material: CNC Toolpath Generator (CNC 刀路)**.
+5. Open the **3D Viewport Sidebar (`N`) → CNC Toolpath** tab.
+
+---
+
+## Quick Start / 快速上手
+
+1. Select a mesh object and enter **Edit Mode (`Tab`)**.
+2. Select target faces (or use the built-in **Smart Select** helpers: `Coplanar`, `Sidewalls`, `Fillets`, `Chamfers`).
+3. Click one of the 5 assignment buttons: **`Pocket`**, **`Flat Face`**, **`Sidewall`**, **`Fillet`**, or **`Chamfer`**.
+4. Switch back to **Object Mode** and tune parameters live in the corresponding surface tab, or apply/save a **Machining Preset**.
+5. After editing your base material, click **`Resync Base Material`** to sync updates non-destructively while keeping all CNC toolmark wiring intact.
+
+---
+
+## Compatibility / 兼容性
+
+- **Blender**: 5.2 LTS (recommended)
+- **Render Engines**: Cycles (CPU / CUDA / OptiX) and EEVEE
+
+## License / 开源协议
+
+Licensed under the [GNU General Public License v3.0 or later (GPL-3.0-or-later)](https://www.gnu.org/licenses/gpl-3.0.html), matching Blender's addon licensing.

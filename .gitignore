@@ -5,12 +5,15 @@ __pycache__/
 cnc_toolpath_cache/
 
 # Blender backup & temporary files
+*.blend
 *.blend1
 *.blend2
-未命名.blend
+*.obj
+*.mtl
+*.psd
+未命名*
 
 # Large binary test assets & build zip artifacts
-MP9_UV.blend
 *.mp4
 *.zip
 
