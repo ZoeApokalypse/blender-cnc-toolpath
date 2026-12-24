@@ -554,14 +554,15 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
     # =====================================================================
     sidewall_axis: EnumProperty(
         name="Sidewall Axis",
-        description="Spindle tool axis direction in local object coordinates",
+        description="Spindle tool axis direction (Auto detects exact per-pocket axis automatically)",
         items=[
-            ("+Z", "+Z", "+Z"),
-            ("-Z", "-Z", "-Z"),
-            ("+X", "+X", "+X"),
-            ("-X", "-X", "-X"),
-            ("+Y", "+Y", "+Y"),
-            ("-Y", "-Y", "-Y"),
+            ("AUTO", "Auto (Pocket Axis)", "Automatically detect each sidewall island's exact spindle axis", "", 6),
+            ("+Z", "+Z", "+Z", "", 0),
+            ("-Z", "-Z", "-Z", "", 1),
+            ("+X", "+X", "+X", "", 2),
+            ("-X", "-X", "-X", "", 3),
+            ("+Y", "+Y", "+Y", "", 4),
+            ("-Y", "-Y", "-Y", "", 5),
         ],
         default=DEFAULT_SIDEWALL_AXIS,
         update=_on_object_sidewall_axis_update,

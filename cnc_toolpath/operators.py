@@ -451,8 +451,20 @@ class CNC_OT_select_sidewalls(bpy.types.Operator):
     def execute(self, context):
         obj = context.active_object
         axis_key = obj.cnc_toolpath.sidewall_axis
-        axis = Vector(SIDEWALL_AXIS_VECTORS.get(axis_key, (0.0, 0.0, 1.0))).normalized()
         bm = bmesh.from_edit_mesh(obj.data)
+
+        if axis_key == "AUTO":
+            seeds = [f for f in bm.faces if f.select]
+            if seeds:
+                # If a planar pocket floor was selected, use its average normal as spindle axis
+                n_acc = Vector((0.0, 0.0, 0.0))
+                for f in seeds:
+                    n_acc += f.normal * max(f.calc_area(), 1e-10)
+                axis = n_acc.normalized() if n_acc.length > 1e-6 else Vector((0.0, 0.0, 1.0))
+            else:
+                axis = Vector((0.0, 0.0, 1.0))
+        else:
+            axis = Vector(SIDEWALL_AXIS_VECTORS.get(axis_key, (0.0, 0.0, 1.0))).normalized()
 
         sin_tol = math.sin(math.radians(10.0))
         count = 0

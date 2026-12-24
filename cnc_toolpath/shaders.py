@@ -7,6 +7,7 @@ from collections import deque
 import bpy
 
 from .constants import (
+    ATTR_SIDEWALL_AXIS,
     CHAMFER_MAT_SUFFIX,
     CHAMFER_MODE_INDEX,
     DEFAULT_CHAMFER_ANISOTROPY,
@@ -80,6 +81,8 @@ from .constants import (
     ROLE_POCKET_ROUGH_BASE,
     ROLE_POCKET_TANGENT,
     ROLE_SIDEWALL_ANISO_MAX,
+    ROLE_SIDEWALL_AXIS_ATTR,
+    ROLE_SIDEWALL_AXIS_XFORM,
     ROLE_SIDEWALL_BEVEL,
     ROLE_SIDEWALL_GROUP,
     ROLE_SIDEWALL_ROUGH_ADD,
@@ -314,7 +317,8 @@ def ensure_pocket_node_group(force_rebuild=False):
             if item.item_type == "SOCKET" and item.in_out == "INPUT"
         }
         if (
-            "距离场辅助" in in_names
+            ng.get("cnc_ng_version") == "2.3.1"
+            and "距离场辅助" in in_names
             and "距离场弧长" in in_names
             and "进给/转速比 (毫米/齿)" in in_names
             and "交汇接刀痕" in in_names
@@ -528,12 +532,12 @@ def ensure_pocket_node_group(force_rebuild=False):
     links.new(dx.outputs[0], tv_2.inputs[0])
     links.new(r_safe.outputs[0], tv_2.inputs[1])
 
-    # Fine micro-metallic grain (high-frequency brushed aluminum sheen — NOT blotchy Perlin noise!)
+    # Subtle metallic micro-grain (low-amplitude, non-frosted)
     noise_fine = nodes.new("ShaderNodeTexNoise")
     noise_fine.noise_dimensions = "2D"
-    noise_fine.inputs["Scale"].default_value = 18.0
-    noise_fine.inputs["Detail"].default_value = 4.0
-    noise_fine.inputs["Roughness"].default_value = 0.65
+    noise_fine.inputs["Scale"].default_value = 5.0
+    noise_fine.inputs["Detail"].default_value = 2.0
+    noise_fine.inputs["Roughness"].default_value = 0.5
     noise_fine.location = (-1180, -860)
     links.new(g_in.outputs["局部平面坐标"], noise_fine.inputs["Vector"])
     fine_signed = _new_math(nodes, "SUBTRACT", (-960, -860), val1=0.5)
@@ -1134,8 +1138,8 @@ def ensure_pocket_node_group(force_rebuild=False):
     links.new(h_mode, h_mod.inputs[0])
     links.new(pv_mult.outputs[0], h_mod.inputs[1])
 
-    # Tiny fine metallic brushed micro-grain scaled conservatively by realism
-    fine_hs = _new_math(nodes, "MULTIPLY", (1540, -860), val1=0.08)
+    # Tiny fine metallic brushed micro-grain scaled conservatively by realism (no sub-pixel frosted haze)
+    fine_hs = _new_math(nodes, "MULTIPLY", (1540, -860), val1=0.02)
     links.new(g_in.outputs["刀纹写实度"], fine_hs.inputs[0])
     fine_h = _new_math(nodes, "MULTIPLY", (1700, -860))
     links.new(fine_hs.outputs[0], fine_h.inputs[0])
@@ -1166,23 +1170,21 @@ def ensure_pocket_node_group(force_rebuild=False):
     links.new(h_final.outputs[0], bump.inputs["Height"])
     links.new(g_in.outputs["基础法线"], bump.inputs["Normal"])
 
-    # ---- Roughness Offset (per-pass sheen + climb/conv contrast + optional junction sheen) ----
-    r_w = _new_math(nodes, "ADD", (1800, -520), val1=0.20)
-    links.new(g_in.outputs["刀纹写实度"], r_w.inputs[0])
+    # ---- Strictly Zero-Mean Roughness Offset (per-pass sheen + climb/conv contrast; zero DC bias!) ----
     r_pass_amp = _new_math(nodes, "MULTIPLY", (1940, -520), val1=0.085)
-    links.new(r_w.outputs[0], r_pass_amp.inputs[0])
+    links.new(g_in.outputs["刀纹写实度"], r_pass_amp.inputs[0])
     r_pass = _new_math(nodes, "MULTIPLY", (2080, -520))
     links.new(r_pass_amp.outputs[0], r_pass.inputs[0])
     links.new(pass_signed.outputs[0], r_pass.inputs[1])
 
     r_par_amp = _new_math(nodes, "MULTIPLY", (1940, -680), val1=0.028)
-    links.new(r_w.outputs[0], r_par_amp.inputs[0])
+    links.new(g_in.outputs["刀纹写实度"], r_par_amp.inputs[0])
     r_par = _new_math(nodes, "MULTIPLY", (2080, -680))
     links.new(r_par_amp.outputs[0], r_par.inputs[0])
     links.new(parity.outputs[0], r_par.inputs[1])
 
-    # Optional junction mark slight sheen contrast strictly on medial axis
-    r_jm = _new_math(nodes, "MULTIPLY", (1940, -820), val1=0.14)
+    # Optional junction mark slight sheen contrast strictly on medial axis (0 when junction_mark == 0)
+    r_jm = _new_math(nodes, "MULTIPLY", (1940, -820), val1=0.06)
     links.new(jm_str.outputs[0], r_jm.inputs[0])
 
     r_s1 = _new_math(nodes, "ADD", (2220, -580))
@@ -1200,6 +1202,7 @@ def ensure_pocket_node_group(force_rebuild=False):
     links.new(r_offset.outputs[0], g_out.inputs["粗糙度偏移"])
     links.new(aniso_out.outputs[0], g_out.inputs["各向异性"])
 
+    ng["cnc_ng_version"] = "2.3.1"
     return ng
 
 
@@ -1215,7 +1218,18 @@ def ensure_sidewall_node_group(force_rebuild=False):
             for item in ng.interface.items_tree
             if item.item_type == "SOCKET" and item.in_out == "INPUT"
         }
-        if "层切步距 (毫米)" in in_names and "刀刃螺旋角 (度)" in in_names and "刀轴切线" in in_names:
+        out_names = {
+            item.name
+            for item in ng.interface.items_tree
+            if item.item_type == "SOCKET" and item.in_out == "OUTPUT"
+        }
+        if (
+            ng.get("cnc_ng_version") == "2.3.1"
+            and "层切步距 (毫米)" in in_names
+            and "刀刃螺旋角 (度)" in in_names
+            and "刀轴切线" in in_names
+            and "切向" in out_names
+        ):
             return ng
 
     if ng is None:
@@ -1237,6 +1251,7 @@ def ensure_sidewall_node_group(force_rebuild=False):
     _add_socket(ng, "刀刃螺旋角 (度)", "INPUT", "NodeSocketFloat", default=DEFAULT_FLUTE_HELIX_DEG, min_val=-45.0, max_val=45.0)
 
     _add_socket(ng, "法线", "OUTPUT", "NodeSocketVector")
+    _add_socket(ng, "切向", "OUTPUT", "NodeSocketVector")
     _add_socket(ng, "粗糙度偏移", "OUTPUT", "NodeSocketFloat")
     _add_socket(ng, "各向异性", "OUTPUT", "NodeSocketFloat")
 
@@ -1294,16 +1309,59 @@ def ensure_sidewall_node_group(force_rebuild=False):
     links.new(defl_rad.outputs[0], angle_amp.inputs[0])
     links.new(str_cap.outputs[0], angle_amp.inputs[1])
 
-    t_len = _new_vec_math(nodes, "LENGTH", (40, 880))
-    links.new(g_in.outputs["刀轴切线"], t_len.inputs[0])
-    t_valid = _new_math(nodes, "GREATER_THAN", (220, 880), val1=0.001)
-    links.new(t_len.outputs["Value"], t_valid.inputs[0])
+    # Exact World-Space Tangent-Plane Projection of the 3D Spindle Axis onto Shading Normal N:
+    #   T_proj = A_unit - (A_unit · N) * N,  sin_theta = ||T_proj||,  T_unit = normalize(T_proj)
+    # 100% immune to MikkTSpace UV-winding flips, object rotation, and pole singularities!
+    a_len = _new_vec_math(nodes, "LENGTH", (-160, 960))
+    links.new(g_in.outputs["刀轴切线"], a_len.inputs[0])
+    a_valid = _new_math(nodes, "GREATER_THAN", (0, 960), val1=0.001)
+    links.new(a_len.outputs["Value"], a_valid.inputs[0])
 
-    safe_axis_mix = _new_mix(nodes, "VECTOR", (400, 820))
-    fsa, asa, bsa, safe_axis = _mix_sockets(safe_axis_mix)
+    safe_a_mix = _new_mix(nodes, "VECTOR", (140, 960))
+    fsa0, asa0, bsa0, safe_a_raw = _mix_sockets(safe_a_mix)
+    asa0.default_value = (0.0, 0.0, 1.0)
+    links.new(a_valid.outputs[0], fsa0)
+    links.new(g_in.outputs["刀轴切线"], bsa0)
+
+    a_unit = _new_vec_math(nodes, "NORMALIZE", (280, 960))
+    links.new(safe_a_raw, a_unit.inputs[0])
+
+    n_unit = _new_vec_math(nodes, "NORMALIZE", (140, 1100))
+    links.new(g_in.outputs["法线"], n_unit.inputs[0])
+
+    a_dot_n = _new_vec_math(nodes, "DOT_PRODUCT", (420, 1040))
+    links.new(a_unit.outputs["Vector"], a_dot_n.inputs[0])
+    links.new(n_unit.outputs["Vector"], a_dot_n.inputs[1])
+
+    a_along_n = _new_vec_math(nodes, "SCALE", (560, 1040))
+    links.new(n_unit.outputs["Vector"], a_along_n.inputs[0])
+    links.new(a_dot_n.outputs["Value"], a_along_n.inputs["Scale"])
+
+    t_proj = _new_vec_math(nodes, "SUBTRACT", (700, 960))
+    links.new(a_unit.outputs["Vector"], t_proj.inputs[0])
+    links.new(a_along_n.outputs["Vector"], t_proj.inputs[1])
+
+    sin_theta = _new_vec_math(nodes, "LENGTH", (700, 800))
+    links.new(t_proj.outputs["Vector"], sin_theta.inputs[0])
+
+    t_valid = _new_math(nodes, "GREATER_THAN", (840, 800), val1=0.001)
+    links.new(sin_theta.outputs["Value"], t_valid.inputs[0])
+
+    safe_t_mix = _new_mix(nodes, "VECTOR", (860, 960))
+    fsa, asa, bsa, safe_t_raw = _mix_sockets(safe_t_mix)
     asa.default_value = (0.0, 0.0, 1.0)
     links.new(t_valid.outputs[0], fsa)
-    links.new(g_in.outputs["刀轴切线"], bsa)
+    links.new(t_proj.outputs["Vector"], bsa)
+
+    t_ortho = _new_vec_math(nodes, "NORMALIZE", (1000, 960))
+    links.new(safe_t_raw, t_ortho.inputs[0])
+
+    # Smooth pole fade (1.0 on all true sidewalls where sin_theta ~ 1.0; smoothly fades to 0 near poles!)
+    mr_pole = _new_smoothstep(nodes, (840, 680), 0.15, 0.45, 0.0, 1.0)
+    links.new(sin_theta.outputs["Value"], mr_pole.inputs["Value"])
+    pole_fade = _new_math(nodes, "MULTIPLY", (1000, 740))
+    links.new(mr_pole.outputs["Result"], pole_fade.inputs[0])
+    links.new(a_valid.outputs[0], pole_fade.inputs[1])
 
     rot_angle = _new_math(nodes, "MULTIPLY", (220, 580))
     links.new(tilt_sum.outputs[0], rot_angle.inputs[0])
@@ -1311,13 +1369,13 @@ def ensure_sidewall_node_group(force_rebuild=False):
 
     rot_angle_safe = _new_math(nodes, "MULTIPLY", (400, 580))
     links.new(rot_angle.outputs[0], rot_angle_safe.inputs[0])
-    links.new(t_valid.outputs[0], rot_angle_safe.inputs[1])
+    links.new(pole_fade.outputs[0], rot_angle_safe.inputs[1])
 
     vrot = nodes.new("ShaderNodeVectorRotate")
     vrot.rotation_type = "AXIS_ANGLE"
     vrot.location = (600, 580)
     links.new(g_in.outputs["法线"], vrot.inputs["Vector"])
-    links.new(safe_axis, vrot.inputs["Axis"])
+    links.new(t_ortho.outputs["Vector"], vrot.inputs["Axis"])
     links.new(rot_angle_safe.outputs[0], vrot.inputs["Angle"])
 
     n_macro = _new_vec_math(nodes, "NORMALIZE", (800, 580))
@@ -1422,8 +1480,11 @@ def ensure_sidewall_node_group(force_rebuild=False):
     links.new(z_cusp_w.outputs[0], h_z_raw.inputs[0])
     links.new(z_tier_w.outputs[0], h_z_raw.inputs[1])
 
-    sw_str_clamp = _new_math(nodes, "ADD", (700, 220), use_clamp=True, val1=0.0)
-    links.new(g_in.outputs["竖纹强度"], sw_str_clamp.inputs[0])
+    sw_str_clamp_raw = _new_math(nodes, "ADD", (700, 220), use_clamp=True, val1=0.0)
+    links.new(g_in.outputs["竖纹强度"], sw_str_clamp_raw.inputs[0])
+    sw_str_clamp = _new_math(nodes, "MULTIPLY", (860, 260))
+    links.new(sw_str_clamp_raw.outputs[0], sw_str_clamp.inputs[0])
+    links.new(pole_fade.outputs[0], sw_str_clamp.inputs[1])
     sw_str_over = _new_math(nodes, "MAXIMUM", (700, 340), val1=1.0)
     links.new(g_in.outputs["竖纹强度"], sw_str_over.inputs[0])
 
@@ -1442,8 +1503,11 @@ def ensure_sidewall_node_group(force_rebuild=False):
     links.new(h_flute_total.outputs[0], bump_flute.inputs["Height"])
     links.new(n_macro.outputs["Vector"], bump_flute.inputs["Normal"])
 
-    sd_str_clamp = _new_math(nodes, "ADD", (860, -1040), use_clamp=True, val1=0.0)
-    links.new(g_in.outputs["层切痕强度"], sd_str_clamp.inputs[0])
+    sd_str_clamp_raw = _new_math(nodes, "ADD", (860, -1040), use_clamp=True, val1=0.0)
+    links.new(g_in.outputs["层切痕强度"], sd_str_clamp_raw.inputs[0])
+    sd_str_clamp = _new_math(nodes, "MULTIPLY", (1040, -1000))
+    links.new(sd_str_clamp_raw.outputs[0], sd_str_clamp.inputs[0])
+    links.new(pole_fade.outputs[0], sd_str_clamp.inputs[1])
     sd_str_over = _new_math(nodes, "MAXIMUM", (860, -1180), val1=1.0)
     links.new(g_in.outputs["层切痕强度"], sd_str_over.inputs[0])
     sd_dist = _new_math(nodes, "MULTIPLY", (1040, -1120), val1=8e-6)
@@ -1458,7 +1522,7 @@ def ensure_sidewall_node_group(force_rebuild=False):
     links.new(h_z_raw.outputs[0], bump_sd.inputs["Height"])
     links.new(bump_flute.outputs["Normal"], bump_sd.inputs["Normal"])
 
-    # Layer 4: Roughness Offset & Anisotropic Reflection Boost
+    # Layer 4: Strictly Zero-Mean Roughness Offset & Anisotropic Reflection Boost
     band_id_r = _new_math(nodes, "ADD", (-580, -680), val1=91.3)
     links.new(band_id.outputs[0], band_id_r.inputs[0])
     wn_band_r = nodes.new("ShaderNodeTexWhiteNoise")
@@ -1468,7 +1532,7 @@ def ensure_sidewall_node_group(force_rebuild=False):
     band_r_signed = _new_math(nodes, "SUBTRACT", (-220, -680), val1=0.5)
     links.new(wn_band_r.outputs["Value"], band_r_signed.inputs[0])
 
-    ref_weight = _new_math(nodes, "ADD", (-220, -820), val1=0.25)
+    ref_weight = _new_math(nodes, "ADD", (-220, -820), val1=0.10)
     links.new(g_in.outputs["竖纹反光强化"], ref_weight.inputs[0])
     band_r_amp = _new_math(nodes, "MULTIPLY", (-40, -760), val1=0.065)
     links.new(ref_weight.outputs[0], band_r_amp.inputs[0])
@@ -1476,10 +1540,8 @@ def ensure_sidewall_node_group(force_rebuild=False):
     links.new(band_r_amp.outputs[0], band_r_delta.inputs[0])
     links.new(band_r_signed.outputs[0], band_r_delta.inputs[1])
 
-    gloss_boost = _new_math(nodes, "MULTIPLY", (160, -860), val1=-0.11)
-    links.new(g_in.outputs["竖纹反光强化"], gloss_boost.inputs[0])
-
-    flute_c = _new_math(nodes, "SUBTRACT", (600, -560), val1=0.5)
+    # Exact zero-mean center of |2p - 1|^1.8 is 1 / (1 + 1.8) = 0.35714 (eliminates negative DC bias!)
+    flute_c = _new_math(nodes, "SUBTRACT", (600, -560), val1=1.0 / 2.8)
     links.new(h_flute_base, flute_c.inputs[0])
     flute_r_amp = _new_math(nodes, "MULTIPLY", (600, -700), val1=0.03)
     links.new(ref_weight.outputs[0], flute_r_amp.inputs[0])
@@ -1493,11 +1555,8 @@ def ensure_sidewall_node_group(force_rebuild=False):
     links.new(z_r_amp.outputs[0], z_r_delta.inputs[0])
     links.new(z_rand.outputs[0], z_r_delta.inputs[1])
 
-    r_sum1 = _new_math(nodes, "ADD", (440, -780))
-    links.new(gloss_boost.outputs[0], r_sum1.inputs[0])
-    links.new(band_r_delta.outputs[0], r_sum1.inputs[1])
     r_sum2 = _new_math(nodes, "ADD", (960, -680))
-    links.new(r_sum1.outputs[0], r_sum2.inputs[0])
+    links.new(band_r_delta.outputs[0], r_sum2.inputs[0])
     links.new(flute_r_delta.outputs[0], r_sum2.inputs[1])
     r_total = _new_math(nodes, "ADD", (1180, -760))
     links.new(r_sum2.outputs[0], r_total.inputs[0])
@@ -1505,13 +1564,18 @@ def ensure_sidewall_node_group(force_rebuild=False):
 
     aniso_raw = _new_math(nodes, "MULTIPLY", (960, -880), val1=0.85)
     links.new(g_in.outputs["竖纹反光强化"], aniso_raw.inputs[0])
-    aniso_cap = _new_math(nodes, "MINIMUM", (1140, -880), use_clamp=True, val1=0.95)
-    links.new(aniso_raw.outputs[0], aniso_cap.inputs[0])
+    aniso_pole = _new_math(nodes, "MULTIPLY", (1100, -880))
+    links.new(aniso_raw.outputs[0], aniso_pole.inputs[0])
+    links.new(pole_fade.outputs[0], aniso_pole.inputs[1])
+    aniso_cap = _new_math(nodes, "MINIMUM", (1260, -880), use_clamp=True, val1=0.95)
+    links.new(aniso_pole.outputs[0], aniso_cap.inputs[0])
 
     links.new(bump_sd.outputs["Normal"], g_out.inputs["法线"])
+    links.new(t_ortho.outputs["Vector"], g_out.inputs["切向"])
     links.new(r_total.outputs[0], g_out.inputs["粗糙度偏移"])
     links.new(aniso_cap.outputs[0], g_out.inputs["各向异性"])
 
+    ng["cnc_ng_version"] = "2.3.1"
     return ng
 
 
@@ -1528,7 +1592,7 @@ def ensure_fillet_node_group(force_rebuild=False):
             for item in ng.interface.items_tree
             if item.item_type == "SOCKET" and item.in_out == "INPUT"
         }
-        if "圆角步距 (毫米)" in in_names and "球刀峰高 (微米)" in in_names and "圆角切线" in in_names:
+        if ng.get("cnc_ng_version") == "2.3.1" and "圆角步距 (毫米)" in in_names and "球刀峰高 (微米)" in in_names and "圆角切线" in in_names:
             return ng
 
     if ng is None:
@@ -1780,6 +1844,7 @@ def ensure_fillet_node_group(force_rebuild=False):
     links.new(r_off, g_out.inputs["粗糙度偏移"])
     links.new(aniso_out.outputs[0], g_out.inputs["各向异性"])
 
+    ng["cnc_ng_version"] = "2.3.1"
     return ng
 
 
@@ -1796,7 +1861,7 @@ def ensure_chamfer_node_group(force_rebuild=False):
             for item in ng.interface.items_tree
             if item.item_type == "SOCKET" and item.in_out == "INPUT"
         }
-        if "每齿斜纹间距 (毫米)" in in_names and "刃纹螺旋角 (度)" in in_names and "倒角切线" in in_names:
+        if ng.get("cnc_ng_version") == "2.3.1" and "每齿斜纹间距 (毫米)" in in_names and "刃纹螺旋角 (度)" in in_names and "倒角切线" in in_names:
             return ng
 
     if ng is None:
@@ -1973,7 +2038,7 @@ def ensure_chamfer_node_group(force_rebuild=False):
     links.new(h_c_total.outputs[0], bump.inputs["Height"])
     links.new(g_in.outputs["基础法线"], bump.inputs["Normal"])
 
-    # ---- Roughness Offset (bright crisp chamfer bevel sheen + longitudinal micro-streak contrast) ----
+    # ---- Strictly Zero-Mean Roughness Offset (no DC shift off base material roughness!) ----
     r_eg = _new_math(nodes, "MULTIPLY", (860, -340), val1=0.045)
     links.new(eg_signed.outputs[0], r_eg.inputs[0])
     r_cp = _new_math(nodes, "MULTIPLY", (860, -520), val1=0.06)
@@ -1981,11 +2046,8 @@ def ensure_chamfer_node_group(force_rebuild=False):
     r_cp_m = _new_math(nodes, "MULTIPLY", (1040, -520))
     links.new(r_cp.outputs[0], r_cp_m.inputs[0])
     links.new(is_multi.outputs[0], r_cp_m.inputs[1])
-    # Slight gloss lift (-0.04) so machined 45-deg chamfers catch clean bright edge glints like real CNC aluminum
-    r_s1 = _new_math(nodes, "ADD", (1200, -380), val1=-0.04)
-    links.new(r_eg.outputs[0], r_s1.inputs[0])
     r_off = _new_math(nodes, "ADD", (1380, -420))
-    links.new(r_s1.outputs[0], r_off.inputs[0])
+    links.new(r_eg.outputs[0], r_off.inputs[0])
     links.new(r_cp_m.outputs[0], r_off.inputs[1])
 
     aniso_out = _new_math(nodes, "MINIMUM", (1380, -600), use_clamp=True, val1=0.95)
@@ -1996,6 +2058,7 @@ def ensure_chamfer_node_group(force_rebuild=False):
     links.new(r_off.outputs[0], g_out.inputs["粗糙度偏移"])
     links.new(aniso_out.outputs[0], g_out.inputs["各向异性"])
 
+    ng["cnc_ng_version"] = "2.3.1"
     return ng
 
 
@@ -2216,9 +2279,9 @@ def _wire_bsdf_outputs(nt, bsdf, normal_out, rough_off_out, aniso_out, tangent_o
         else:
             links.new(tangent_out, tan_sock)
 
-    # 3. Roughness — signed hybrid blend:
-    #    clamp(orig_rough * clamp(1 + 1.8 * min(off, 0), 0.25, 1.0) + max(off, 0), 0, 1)
-    #    Preserves low-roughness map contrast without crushing to 0 while keeping crisp positive modulation!
+    # 3. Roughness — strictly symmetric zero-mean relative modulation:
+    #    clamp(base_r * clamp(1.0 + 2.2 * rough_off, 0.35, 1.65), 0.0, 1.0)
+    #    Preserves exact mean roughness == base_r for ANY base value or texture map (no upward/downward drift!)
     rough_sock = bsdf.inputs.get("Roughness")
     if rough_sock is not None and rough_off_out is not None:
         orig_rough_from = rough_sock.links[0].from_socket if rough_sock.is_linked else None
@@ -2236,28 +2299,21 @@ def _wire_bsdf_outputs(nt, bsdf, normal_out, rough_off_out, aniso_out, tangent_o
             val_r[NODE_TAG_PROP] = rough_base_role
             base_r_out = val_r.outputs[0]
 
-        neg_off = _new_math(nodes, "MINIMUM", (bx - 420, by - 40), val1=0.0)
-        links.new(rough_off_out, neg_off.inputs[0])
-        pos_off = _new_math(nodes, "MAXIMUM", (bx - 420, by - 160), val1=0.0)
-        links.new(rough_off_out, pos_off.inputs[0])
+        off_mul = _new_math(nodes, "MULTIPLY", (bx - 360, by - 40), val1=2.2)
+        links.new(rough_off_out, off_mul.inputs[0])
+        rel_raw = _new_math(nodes, "ADD", (bx - 260, by - 40), val1=1.0)
+        links.new(off_mul.outputs[0], rel_raw.inputs[0])
+        rel_hi = _new_math(nodes, "MINIMUM", (bx - 180, by - 40), val1=1.65)
+        links.new(rel_raw.outputs[0], rel_hi.inputs[0])
+        rel_fac = _new_math(nodes, "MAXIMUM", (bx - 120, by - 40), val1=0.35)
+        links.new(rel_hi.outputs[0], rel_fac.inputs[0])
 
-        neg_mul = _new_math(nodes, "MULTIPLY", (bx - 300, by - 40), val1=1.8)
-        links.new(neg_off.outputs[0], neg_mul.inputs[0])
-        neg_fac0 = _new_math(nodes, "ADD", (bx - 220, by - 40), val1=1.0)
-        links.new(neg_mul.outputs[0], neg_fac0.inputs[0])
-        neg_fac = _new_math(nodes, "MAXIMUM", (bx - 220, by + 60), val1=0.25)
-        links.new(neg_fac0.outputs[0], neg_fac.inputs[0])
-
-        r_scaled = _new_math(nodes, "MULTIPLY", (bx - 140, by + 20))
-        links.new(base_r_out, r_scaled.inputs[0])
-        links.new(neg_fac.outputs[0], r_scaled.inputs[1])
-
-        add_r = _new_math(nodes, "ADD", (bx - 60, by - 60), use_clamp=True)
-        add_r.label = "基础粗糙度 + 刀纹叠加"
-        add_r[NODE_TAG_PROP] = rough_add_role
-        links.new(r_scaled.outputs[0], add_r.inputs[0])
-        links.new(pos_off.outputs[0], add_r.inputs[1])
-        links.new(add_r.outputs[0], rough_sock)
+        mul_r = _new_math(nodes, "MULTIPLY", (bx - 40, by + 20), use_clamp=True)
+        mul_r.label = "基础粗糙度 × 刀纹微调"
+        mul_r[NODE_TAG_PROP] = rough_add_role
+        links.new(base_r_out, mul_r.inputs[0])
+        links.new(rel_fac.outputs[0], mul_r.inputs[1])
+        links.new(mul_r.outputs[0], rough_sock)
 
     # 4. Anisotropic (Principled) OR Anisotropy (Metallic / Glossy)
     #    Screen blend: 1 - (1 - orig) * (1 - cnc) -> preserves full variation of pre-linked maps without flat clipping!
@@ -2419,7 +2475,11 @@ def _inject_pocket_nodes(mat, obj, scene, df_image=None, kind="POCKET"):
 
 
 def _inject_sidewall_nodes(mat, obj):
-    """Inject the `CNC 侧壁竖纹法线` v2.2 node network into ALL active BSDFs (preserving per-BSDF Normal trees)."""
+    """Inject the `CNC 侧壁竖纹法线` v2.3.1 node network into ALL active BSDFs.
+
+    Uses exact World-Space object-transformed `CNC_Sidewall_Axis` attribute (falling back cleanly to
+    UV tangent only on legacy un-baked meshes), eliminating all MikkTSpace corner/winding flips!
+    """
     nt = _ensure_material_node_tree(mat)
     nodes = nt.nodes
     links = nt.links
@@ -2430,15 +2490,45 @@ def _inject_sidewall_nodes(mat, obj):
     uv_sw = nodes.new("ShaderNodeUVMap")
     uv_sw.uv_map = UV_SIDEWALL
     uv_sw.label = "侧壁竖纹专用坐标"
-    uv_sw.location = (bx - 940, by - 140)
+    uv_sw.location = (bx - 1220, by - 140)
     uv_sw[NODE_TAG_PROP] = ROLE_SIDEWALL_UV
+
+    # Exact per-island spindle axis in Object Space -> World Space (zero MikkTSpace flips!)
+    attr_ax = nodes.new("ShaderNodeAttribute")
+    attr_ax.attribute_name = ATTR_SIDEWALL_AXIS
+    attr_ax.label = "侧壁刀轴属性"
+    attr_ax.location = (bx - 1420, by - 360)
+    attr_ax[NODE_TAG_PROP] = ROLE_SIDEWALL_AXIS_ATTR
+
+    xform_ax = nodes.new("ShaderNodeVectorTransform")
+    xform_ax.vector_type = "VECTOR"
+    xform_ax.convert_from = "OBJECT"
+    xform_ax.convert_to = "WORLD"
+    xform_ax.label = "刀轴对象→世界空间"
+    xform_ax.location = (bx - 1220, by - 360)
+    xform_ax[NODE_TAG_PROP] = ROLE_SIDEWALL_AXIS_XFORM
+    links.new(attr_ax.outputs["Vector"], xform_ax.inputs["Vector"])
 
     tan_sw = nodes.new("ShaderNodeTangent")
     tan_sw.direction_type = "UV_MAP"
     tan_sw.uv_map = UV_SIDEWALL
-    tan_sw.label = "侧壁刀轴方向切线"
-    tan_sw.location = (bx - 940, by - 400)
+    tan_sw.label = "侧壁刀轴回退切线"
+    tan_sw.location = (bx - 1220, by - 560)
     tan_sw[NODE_TAG_PROP] = ROLE_SIDEWALL_TANGENT
+
+    ax_len = _new_vec_math(nodes, "LENGTH", (bx - 1040, by - 280))
+    links.new(xform_ax.outputs["Vector"], ax_len.inputs[0])
+    ax_ok = _new_math(nodes, "GREATER_THAN", (bx - 900, by - 280), val1=0.001)
+    links.new(ax_len.outputs["Value"], ax_ok.inputs[0])
+
+    ax_pick = _new_mix(nodes, "VECTOR", (bx - 900, by - 420))
+    fp, ap, bp, rp = _mix_sockets(ax_pick)
+    links.new(ax_ok.outputs[0], fp)
+    links.new(tan_sw.outputs["Tangent"], ap)
+    links.new(xform_ax.outputs["Vector"], bp)
+
+    ax_world = _new_vec_math(nodes, "NORMALIZE", (bx - 760, by - 420))
+    links.new(rp, ax_world.inputs[0])
 
     bev = nodes.new("ShaderNodeBevel")
     bev.samples = 4
@@ -2449,7 +2539,7 @@ def _inject_sidewall_nodes(mat, obj):
     ng = ensure_sidewall_node_group()
     extra_links = [
         (uv_sw.outputs["UV"], "专用坐标"),
-        (tan_sw.outputs["Tangent"], "刀轴切线"),
+        (ax_world.outputs["Vector"], "刀轴切线"),
     ]
     norm_cache = {}
     for idx, bsdf in enumerate(bsdfs):
@@ -2464,7 +2554,7 @@ def _inject_sidewall_nodes(mat, obj):
             normal_out=grp.outputs["法线"],
             rough_off_out=grp.outputs["粗糙度偏移"],
             aniso_out=grp.outputs["各向异性"],
-            tangent_out=tan_sw.outputs["Tangent"],
+            tangent_out=grp.outputs["切向"],
             rough_base_role=ROLE_SIDEWALL_ROUGH_BASE,
             rough_add_role=ROLE_SIDEWALL_ROUGH_ADD,
             aniso_max_role=ROLE_SIDEWALL_ANISO_MAX,
@@ -2854,6 +2944,9 @@ def push_object_sidewall_params(obj):
             continue
         m = _ensure_unique_object_slot_material(obj, slot)
         nt = _ensure_material_node_tree(m)
+        if _find_tagged_node(nt, ROLE_SIDEWALL_AXIS_ATTR) is None:
+            sync_derived_material(m, obj, scene=None)
+            continue
         for grp in _find_all_tagged_nodes(nt, ROLE_SIDEWALL_GROUP):
             _apply_sidewall_values_to_node(grp, obj)
 

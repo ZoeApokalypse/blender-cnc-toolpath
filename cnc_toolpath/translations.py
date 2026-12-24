@@ -109,6 +109,7 @@ _ENTRIES = {
 
     # Sidewall Parameters
     "Sidewall Axis": ("侧壁刀轴", "側壁工具軸"),
+    "Auto (Pocket Axis)": ("自动检测 (沿腔体轴)", "自動検出 (ポケット軸)"),
     "Macro Band Width (mm)": ("宏观条带宽度 (毫米)", "マクロ帯幅 (mm)"),
     "Facet Deflection (°)": ("分面偏转角 (度)", "ファセット偏角 (°)"),
     "Fine Flute Pitch (mm)": ("细刃纹间距 (毫米)", "微細刃紋ピッチ (mm)"),

@@ -584,7 +584,8 @@ def _chain_boundary_arc_lengths(boundary_segs_px, inside_mask, seg_id_map, d_mm,
                     k_acc += -a
                 elif a > 0.0:
                     # Concave corner (mitered inward): offset length shortens by -2 * d * tan(a/2)
-                    k_acc -= 2.0 * min(math.tan(0.5 * a), 3.732)
+                    # Cap extreme sliver hairpin turns so thin CAD artifacts don't skew Theta
+                    k_acc -= 2.0 * min(math.tan(0.5 * a), 2.5)
 
             seg_s0_mm[e_idx] = s_acc
             seg_kappa_acc[e_idx] = k_acc
@@ -826,7 +827,7 @@ def _compute_tile_sdf(boundary_segs_px, tris_px, width, height, mm_per_px, corne
         blend = np.clip(np.maximum(d_signed, 0.0) / max(float(corner_smooth_mm) * 1.5, 1e-4), 0.0, 1.0)
         d_signed = d_signed * (1.0 - blend) + d_smooth * blend
 
-    # Step 6: Compute smooth inward unit normal, clean arc mask, and convergence-only medial mask!
+    # Step 6: Compute smooth inward unit normal, tight clean arc mask, and convergence-only medial mask!
     g_sigma = max(1.5, 0.55 * (float(corner_smooth_mm) / max(float(mm_per_px), 1e-5))) if corner_smooth_mm > 1e-4 else 1.5
     gx_blur = _gaussian_smooth_2d(gx_raw, g_sigma)
     gy_blur = _gaussian_smooth_2d(gy_raw, g_sigma)
@@ -835,21 +836,39 @@ def _compute_tile_sdf(boundary_segs_px, tris_px, width, height, mm_per_px, corne
     gx_unit = np.where(grad_coherence > 1e-5, gx_blur / np.maximum(grad_coherence, 1e-5), 1.0)
     gy_unit = np.where(grad_coherence > 1e-5, gy_blur / np.maximum(grad_coherence, 1e-5), 0.0)
 
-    # Physically exact 1-pixel discontinuity detector on s_eval = S0 + d_pos * Theta
-    # (Zero false positives on convex corners, circular holes, or concave fillets!)
-    s_eval = s0_map + np.maximum(d_signed, 0.0) * theta_map
-    s_pad = np.pad(s_eval, ((1, 1), (1, 1)), mode="edge")
-    max_ds = np.maximum.reduce([
-        np.abs(s_pad[1:-1, 1:-1] - s_pad[1:-1, :-2]),
-        np.abs(s_pad[1:-1, 1:-1] - s_pad[1:-1, 2:]),
-        np.abs(s_pad[1:-1, 1:-1] - s_pad[:-2, 1:-1]),
-        np.abs(s_pad[1:-1, 1:-1] - s_pad[2:, 1:-1]),
-    ])
+    # Dedicated tight 1.5px coherence for arc_clean_mask so corner_smooth_mm never erases feed arcs near edges!
+    if g_sigma > 1.6:
+        gx_tight = _gaussian_smooth_2d(gx_raw, 1.5)
+        gy_tight = _gaussian_smooth_2d(gy_raw, 1.5)
+        arc_coherence = np.clip(np.hypot(gx_tight, gy_tight), 0.0, 1.0)
+    else:
+        arc_coherence = grad_coherence
+
+    # Physically exact 1-pixel pass-arc discontinuity detector!
+    # In the shader, each pass evaluates S = S0 + d_pass * Theta at CONSTANT d_pass across the pass,
+    # so adjacent pixels p and q differ by (S0_q - S0_p) + d_mid * (Theta_q - Theta_p).
+    # Evaluating at shared d_mid eliminates the spurious Theta * (d_q - d_p) term that falsely masked
+    # outer perimeter loops whenever |Theta| accumulated beyond 4.0 radians!
+    d_pos = np.maximum(d_signed, 0.0)
+    s0_pad = np.pad(s0_map, ((1, 1), (1, 1)), mode="edge")
+    th_pad = np.pad(theta_map, ((1, 1), (1, 1)), mode="edge")
+    dp_pad = np.pad(d_pos, ((1, 1), (1, 1)), mode="edge")
+
+    s0_c = s0_pad[1:-1, 1:-1]
+    th_c = th_pad[1:-1, 1:-1]
+    dp_c = dp_pad[1:-1, 1:-1]
+
+    ds_left = np.abs((s0_c - s0_pad[1:-1, :-2]) + 0.5 * (dp_c + dp_pad[1:-1, :-2]) * (th_c - th_pad[1:-1, :-2]))
+    ds_right = np.abs((s0_c - s0_pad[1:-1, 2:]) + 0.5 * (dp_c + dp_pad[1:-1, 2:]) * (th_c - th_pad[1:-1, 2:]))
+    ds_up = np.abs((s0_c - s0_pad[:-2, 1:-1]) + 0.5 * (dp_c + dp_pad[:-2, 1:-1]) * (th_c - th_pad[:-2, 1:-1]))
+    ds_down = np.abs((s0_c - s0_pad[2:, 1:-1]) + 0.5 * (dp_c + dp_pad[2:, 1:-1]) * (th_c - th_pad[2:, 1:-1]))
+    max_ds = np.maximum.reduce([ds_left, ds_right, ds_up, ds_down])
+
     wrap_jump = (max_ds > max(4.0 * float(mm_per_px), 0.22)).astype(np.float32)
     wrap_soft = np.clip(_gaussian_smooth_2d(wrap_jump, 0.85) * 1.5, 0.0, 1.0)
 
-    # Clean feed-arc visibility mask (0 on medial axes & wrap seam, 1 cleanly everywhere inside passes)
-    t_ac = np.clip((grad_coherence - 0.84) / (0.96 - 0.84), 0.0, 1.0)
+    # Clean feed-arc visibility mask (0 strictly on medial axes & 1px loop wrap seam, 1 cleanly inside every pass)
+    t_ac = np.clip((arc_coherence - 0.80) / (0.94 - 0.80), 0.0, 1.0)
     arc_clean_mask = ((t_ac * t_ac * (3.0 - 2.0 * t_ac)) * (1.0 - wrap_soft)).astype(np.float32)
 
     # Convergence-only medial-axis strength (for independent `交汇接刀痕`, strictly 0 on convex corners & wrap seams!)
