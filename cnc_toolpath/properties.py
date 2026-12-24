@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Scene and Object PropertyGroups for CNC Toolpath Generator (v2.0)."""
+"""Scene and Object PropertyGroups for CNC Toolpath Generator (v2.2)."""
 
 import bpy
 from bpy.props import (
@@ -11,6 +11,16 @@ from bpy.props import (
 )
 
 from .constants import (
+    CHAMFER_MODE_MULTI,
+    CHAMFER_MODE_SINGLE,
+    DEFAULT_CHAMFER_ANISOTROPY,
+    DEFAULT_CHAMFER_EDGE_GROOVE,
+    DEFAULT_CHAMFER_FLUTE_HEIGHT_UM,
+    DEFAULT_CHAMFER_FLUTE_SPACING_MM,
+    DEFAULT_CHAMFER_HELIX_DEG,
+    DEFAULT_CHAMFER_MODE,
+    DEFAULT_CHAMFER_NORMAL_STRENGTH,
+    DEFAULT_CHAMFER_STEPOVER_MM,
     DEFAULT_CORNER_SMOOTH_MM,
     DEFAULT_CUTTER_BLUNTNESS,
     DEFAULT_CUTTER_DIAMETER_MM,
@@ -18,6 +28,14 @@ from .constants import (
     DEFAULT_FEED_ARC_STRENGTH,
     DEFAULT_FEED_PER_TOOTH_MM,
     DEFAULT_FEED_PITCH_MM,
+    DEFAULT_FILLET_ANISOTROPY,
+    DEFAULT_FILLET_BLUNTNESS,
+    DEFAULT_FILLET_FEED_PITCH_MM,
+    DEFAULT_FILLET_FEED_STRENGTH,
+    DEFAULT_FILLET_MODE,
+    DEFAULT_FILLET_NORMAL_STRENGTH,
+    DEFAULT_FILLET_SCALLOP_UM,
+    DEFAULT_FILLET_STEPOVER_MM,
     DEFAULT_FINE_FLUTE_HEIGHT_UM,
     DEFAULT_FINE_FLUTE_SPACING_MM,
     DEFAULT_FLUTE_HELIX_DEG,
@@ -35,6 +53,8 @@ from .constants import (
     DEFAULT_STEPDOWN_STRENGTH,
     DEFAULT_STEPOVER_MM,
     DEFAULT_TRAILING_CROSSHATCH,
+    FILLET_MODE_BALL_NOSE,
+    FILLET_MODE_FORM_CUTTER,
     POCKET_MODE_CONTOUR,
     POCKET_MODE_FACE_MILL,
     POCKET_MODE_PARALLEL,
@@ -42,7 +62,10 @@ from .constants import (
     POCKET_MODE_TROCHOIDAL,
 )
 from .geometry_sidewall import build_object_sidewall_uvs
+from .presets import get_preset_enum_items
 from .shaders import (
+    push_object_chamfer_params,
+    push_object_fillet_params,
     push_object_pocket_params,
     push_object_sidewall_params,
     push_scene_pocket_params,
@@ -79,35 +102,49 @@ def _on_object_sidewall_axis_update(self, context):
         obj.cnc_toolpath.sidewall_uv_valid = False
 
 
+def _on_object_fillet_update(self, context):
+    obj = getattr(self, "id_data", None)
+    if obj is not None:
+        push_object_fillet_params(obj)
+
+
+def _on_object_chamfer_update(self, context):
+    obj = getattr(self, "id_data", None)
+    if obj is not None:
+        push_object_chamfer_params(obj)
+
+
 class CNCToolpathSceneSettings(bpy.types.PropertyGroup):
     machining_preset: EnumProperty(
-        name="加工工艺预设",
-        description="基于真实 CNC 铣削工艺（立铣精加工/镜面高速铣/面铣飞刀/摆线开粗/球刀等高）的一键参数预设",
+        name="Machining Preset",
+        description="Apply the selected built-in or custom machining preset",
+        items=get_preset_enum_items,
+    )
+    active_ui_tab: EnumProperty(
+        name="Active Tab",
+        description="Switch between Pocket, Sidewall, Fillet, and Chamfer parameter views",
         items=[
-            ("FINISH_ENDMILL", "精密平底立铣 (Ra 1.6 · 默认)", "标准铝合金腔体沿边环切精铣，细腻底刃弧纹与切向各向异性"),
-            ("HSM_MIRROR", "高速精铣镜面 (HSM · Ra 0.8)", "细密步距、极浅残留峰高与高光切向金属反光"),
-            ("FACE_MILL", "大面飞刀面铣 (Face Mill 交叉弧纹)", "宽幅盘铣刀扫掠大圆弧 + 轻微后刀面交叉网纹"),
-            ("TROCHOIDAL_ROUGH", "摆线动态开粗 (Trochoidal HSM)", "高速动态清腔月牙摆线弧纹 + 显著刀纹写实度"),
-            ("ROUGH_HEAVY", "粗铣强刀纹 (Roughing · Ra 6.3)", "大步距深刀峰、强振纹与深腔 Z 向层切接刀痕"),
-            ("SIDEWALL_DEEP", "深腔侧壁精铣 (竖纹 + Z分层痕)", "清晰立铣刀侧刃分面条带 + 真实多刀层切步距线"),
-            ("BALLNOSE_3D", "球刀等高精加工 (3D 曲面步距)", "0.25 mm 细密等高 Z 向步距纹，适合曲面与圆角倒斜"),
+            ("POCKET", "Pocket", "Planar pocket & face milling parameters", "MESH_GRID", 0),
+            ("SIDEWALL", "Sidewall", "Vertical sidewall milling parameters", "MOD_ARRAY", 1),
+            ("FILLET", "Fillet", "Curved fillet machining parameters", "SPHERECURVE", 2),
+            ("CHAMFER", "Chamfer", "Angled chamfer & countersink parameters", "MOD_BEVEL", 3),
         ],
-        default="FINISH_ENDMILL",
+        default="POCKET",
     )
     group_resolution: EnumProperty(
-        name="每个分组分辨率",
-        description="每个平面凹腔分组的距离场贴图分辨率",
+        name="Group Resolution",
+        description="Baked 2D signed distance field texture resolution per planar pocket group",
         items=[
-            ("512", "512", "512 px 距离场分辨率（最快）"),
-            ("1024", "1024", "1024 px 距离场分辨率"),
-            ("2048", "2048", "2048 px 距离场分辨率（推荐）"),
-            ("4096", "4096", "4096 px 超高精度距离场分辨率"),
+            ("512", "512", "512 px (Fastest)"),
+            ("1024", "1024", "1024 px"),
+            ("2048", "2048", "2048 px (Recommended)"),
+            ("4096", "4096", "4096 px (Ultra Sharp)"),
         ],
         default=DEFAULT_GROUP_RESOLUTION,
     )
     corner_smooth_mm: FloatProperty(
-        name="转角平滑 (毫米)",
-        description="沿边轮廓内角 CAM 圆弧平滑半径（0 为严格几何等距；修改后点击更新距离场生效）",
+        name="Corner Smoothing (mm)",
+        description="HSM corner-rounding radius for contour offsets (click Update after changing)",
         default=DEFAULT_CORNER_SMOOTH_MM,
         min=0.0,
         soft_min=0.0,
@@ -117,8 +154,8 @@ class CNCToolpathSceneSettings(bpy.types.PropertyGroup):
         step=5,
     )
     stepover_mm: FloatProperty(
-        name="刀路间距 (毫米)",
-        description="相邻两条 CNC 刀路之间的物理步距（毫米）",
+        name="Stepover (mm)",
+        description="Physical spacing between adjacent CNC toolpath passes (mm)",
         default=DEFAULT_STEPOVER_MM,
         min=0.05,
         soft_min=0.10,
@@ -129,8 +166,8 @@ class CNCToolpathSceneSettings(bpy.types.PropertyGroup):
         update=_on_scene_pocket_update,
     )
     scallop_height_um: FloatProperty(
-        name="残留峰高 (微米)",
-        description="相邻刀路之间的切削残留高度（微米）",
+        name="Scallop Height (µm)",
+        description="Cusp ridge height remaining between adjacent toolpath passes (µm)",
         default=DEFAULT_SCALLOP_HEIGHT_UM,
         min=0.0,
         soft_min=0.0,
@@ -141,8 +178,8 @@ class CNCToolpathSceneSettings(bpy.types.PropertyGroup):
         update=_on_scene_pocket_update,
     )
     normal_strength: FloatProperty(
-        name="法线强度",
-        description="凹腔刀路法线/凹凸整体强度倍率",
+        name="Normal Strength",
+        description="Overall bump/normal intensity multiplier for pocket toolmarks",
         default=DEFAULT_NORMAL_STRENGTH,
         min=0.0,
         soft_min=0.0,
@@ -153,8 +190,8 @@ class CNCToolpathSceneSettings(bpy.types.PropertyGroup):
         update=_on_scene_pocket_update,
     )
     cutter_bluntness: FloatProperty(
-        name="刀具截面圆钝度",
-        description="控制刀路沟槽与刀峰截面形状（2.0 为标准球头/牛鼻刀抛物面）",
+        name="Cutter Bluntness",
+        description="Cross-sectional ridge curvature (2.0 = standard parabolic cusp)",
         default=DEFAULT_CUTTER_BLUNTNESS,
         min=0.15,
         soft_min=0.5,
@@ -165,8 +202,8 @@ class CNCToolpathSceneSettings(bpy.types.PropertyGroup):
         update=_on_scene_pocket_update,
     )
     realism: FloatProperty(
-        name="刀纹写实度",
-        description="真实铣削逐刀微差、顺逆铣反差与多刃偏摆波动（不再添加脏污噪波）",
+        name="Toolmark Realism",
+        description="Realism of per-pass depth/sheen variation and per-tooth runout (no blotchy noise)",
         default=DEFAULT_REALISM,
         min=0.0,
         max=1.0,
@@ -175,8 +212,8 @@ class CNCToolpathSceneSettings(bpy.types.PropertyGroup):
         update=_on_scene_pocket_update,
     )
     pocket_anisotropy: FloatProperty(
-        name="刀纹各向异性",
-        description="沿真实走刀切线方向的各向异性金属拉丝反光强度（还原铣削高光带）",
+        name="Path Anisotropy",
+        description="Anisotropic brushed metallic sheen aligned strictly along the 3D cutter travel direction",
         default=DEFAULT_POCKET_ANISOTROPY,
         min=0.0,
         max=0.95,
@@ -185,8 +222,8 @@ class CNCToolpathSceneSettings(bpy.types.PropertyGroup):
         update=_on_scene_pocket_update,
     )
     feed_arc_strength: FloatProperty(
-        name="底刃进给弧纹",
-        description="刀头旋转叠加进给行进形成的正交次摆线微铣削弧纹强度",
+        name="Bottom Feed Arcs",
+        description="Strength of orthogonal non-circular cycloidal bottom-cutter micro-milling arcs (works across all 5 pocket modes)",
         default=DEFAULT_FEED_ARC_STRENGTH,
         min=0.0,
         max=1.0,
@@ -195,8 +232,8 @@ class CNCToolpathSceneSettings(bpy.types.PropertyGroup):
         update=_on_scene_pocket_update,
     )
     feed_per_tooth_mm: FloatProperty(
-        name="进给/转速比 (毫米/齿)",
-        description="进给速度与主轴转速之比（每齿进给量 fz）：数值越小弧纹越密、越大越疏且摆线倾斜越明显",
+        name="Feed / RPM (mm/tooth)",
+        description="Ratio of feed rate to spindle RPM (feed per tooth fz): smaller = denser arcs, larger = wider & more skewed cycloids",
         default=DEFAULT_FEED_PER_TOOTH_MM,
         min=0.02,
         soft_min=0.06,
@@ -207,8 +244,8 @@ class CNCToolpathSceneSettings(bpy.types.PropertyGroup):
         update=_on_scene_pocket_update,
     )
     junction_mark_strength: FloatProperty(
-        name="交汇接刀痕",
-        description="独立调节沿边刀路中轴交汇脊线区域的接刀过渡微痕（0 为完全干净无扩散）",
+        name="Junction Mark",
+        description="Independent control for toolpath convergence / retract marks along medial-axis junctions (0 = completely clean)",
         default=DEFAULT_JUNCTION_MARK_STRENGTH,
         min=0.0,
         max=1.0,
@@ -216,36 +253,32 @@ class CNCToolpathSceneSettings(bpy.types.PropertyGroup):
         step=2,
         update=_on_scene_pocket_update,
     )
-    show_object_status: BoolProperty(
-        name="物体刀路状态",
-        description="展开或折叠场景中所有含 CNC 刀路物体的状态列表",
-        default=False,
-    )
     cache_dir: StringProperty(
-        name="距离场缓存目录",
-        description="用于保存 32 位浮点 OpenEXR 距离场贴图的目录",
+        name="Distance Field Cache Folder",
+        description="Directory where 32-bit float OpenEXR distance-field maps are saved",
         subtype="DIR_PATH",
         default="//cnc_toolpath_cache",
     )
 
 
 class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
+    # ---- Pocket per-object strategy ----
     pocket_mode: EnumProperty(
-        name="凹腔模式",
-        description="当前物体的凹腔/平面 CNC 铣削走刀策略",
+        name="Pocket Mode",
+        description="Milling toolpath strategy for planar pocket faces on this object",
         items=[
-            (POCKET_MODE_CONTOUR, "沿边轮廓", "基于 2D 边界距离场的等距环切刀路（立铣腔体）"),
-            (POCKET_MODE_PARALLEL, "平行精铣", "沿指定方向角度的往复平行精铣刀路"),
-            (POCKET_MODE_SPIRAL, "连续螺旋", "自动中心 + 偏移 · 固定逆时针连续阿基米德螺旋"),
-            (POCKET_MODE_FACE_MILL, "面铣飞刀", "大直径盘铣刀/飞刀扫掠大圆弧 + 后刀面交叉网纹"),
-            (POCKET_MODE_TROCHOIDAL, "摆线开粗", "高速动态铣削（HSM）连续月牙摆线清腔刀纹"),
+            (POCKET_MODE_CONTOUR, "Contour Offset", "Offset rings following exact 2D pocket boundaries"),
+            (POCKET_MODE_PARALLEL, "Parallel Finish", "Zigzag parallel raster passes at a custom angle"),
+            (POCKET_MODE_SPIRAL, "Continuous Spiral", "Seamless counter-clockwise Archimedean spiral"),
+            (POCKET_MODE_FACE_MILL, "Face Mill", "Wide fly-cutter sweeping arcs with trailing crosshatch"),
+            (POCKET_MODE_TROCHOIDAL, "Trochoidal HSM", "High-speed dynamic crescent clearing toolpaths"),
         ],
         default=POCKET_MODE_CONTOUR,
         update=_on_object_pocket_update,
     )
     parallel_angle: FloatProperty(
-        name="方向角度 (度)",
-        description="平行精铣 / 面铣飞刀 / 摆线开粗的走刀方向角度（度）",
+        name="Path Angle (°)",
+        description="Travel angle for Parallel, Face Mill, and Trochoidal modes (degrees)",
         default=0.0,
         min=-180.0,
         max=180.0,
@@ -254,8 +287,8 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_pocket_update,
     )
     spiral_offset_x: FloatProperty(
-        name="中心 X 偏移 (毫米)",
-        description="连续螺旋刀路中心在局部平面 X 方向的偏移量（毫米）",
+        name="Center Offset X (mm)",
+        description="Spiral origin X offset in local plane coordinates (mm)",
         default=0.0,
         soft_min=-100.0,
         soft_max=100.0,
@@ -264,8 +297,8 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_pocket_update,
     )
     spiral_offset_y: FloatProperty(
-        name="中心 Y 偏移 (毫米)",
-        description="连续螺旋刀路中心在局部平面 Y 方向的偏移量（毫米）",
+        name="Center Offset Y (mm)",
+        description="Spiral origin Y offset in local plane coordinates (mm)",
         default=0.0,
         soft_min=-100.0,
         soft_max=100.0,
@@ -274,8 +307,8 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_pocket_update,
     )
     cutter_diameter_mm: FloatProperty(
-        name="刀具直径 (毫米)",
-        description="面铣飞刀或摆线立铣刀的物理直径（决定扫掠圆弧曲率与道宽）",
+        name="Cutter Diameter (mm)",
+        description="Physical cutter diameter controlling sweep arc radius and lane width (mm)",
         default=DEFAULT_CUTTER_DIAMETER_MM,
         min=1.0,
         soft_min=3.0,
@@ -286,8 +319,8 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_pocket_update,
     )
     feed_pitch_mm: FloatProperty(
-        name="每转进给 (毫米)",
-        description="面铣飞刀相邻扫掠圆弧之间的进给间距（毫米）",
+        name="Feed per Rev (mm)",
+        description="Spacing between sweeping arcs per spindle revolution in Face Mill mode (mm)",
         default=DEFAULT_FEED_PITCH_MM,
         min=0.04,
         soft_min=0.08,
@@ -298,8 +331,8 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_pocket_update,
     )
     trailing_crosshatch: FloatProperty(
-        name="后刀面交叉",
-        description="模拟主轴微小偏摆导致的面铣后刀面回扫交叉网纹强度",
+        name="Trailing Crosshatch",
+        description="Back-cutting trailing-edge crosshatch overlap from slight spindle tram tilt",
         default=DEFAULT_TRAILING_CROSSHATCH,
         min=0.0,
         max=1.0,
@@ -308,28 +341,24 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_pocket_update,
     )
 
-    show_sidewall_advanced: BoolProperty(
-        name="侧壁竖纹高级设置",
-        description="展开或折叠侧壁竖纹参数",
-        default=True,
-    )
+    # ---- Sidewall per-object parameters ----
     sidewall_axis: EnumProperty(
-        name="侧壁刀轴",
-        description="侧壁铣削刀具主轴方向（物体局部坐标系）",
+        name="Sidewall Axis",
+        description="Spindle tool axis direction in local object coordinates",
         items=[
-            ("+Z", "+Z", "沿局部 +Z 轴"),
-            ("-Z", "-Z", "沿局部 -Z 轴"),
-            ("+X", "+X", "沿局部 +X 轴"),
-            ("-X", "-X", "沿局部 -X 轴"),
-            ("+Y", "+Y", "沿局部 +Y 轴"),
-            ("-Y", "-Y", "沿局部 -Y 轴"),
+            ("+Z", "+Z", "+Z"),
+            ("-Z", "-Z", "-Z"),
+            ("+X", "+X", "+X"),
+            ("-X", "-X", "-X"),
+            ("+Y", "+Y", "+Y"),
+            ("-Y", "-Y", "-Y"),
         ],
         default=DEFAULT_SIDEWALL_AXIS,
         update=_on_object_sidewall_axis_update,
     )
     macro_band_width_mm: FloatProperty(
-        name="宏观条带宽度 (毫米)",
-        description="侧壁立铣刀插补分面/宏观竖向条带的宽度（毫米）",
+        name="Macro Band Width (mm)",
+        description="Width of vertical CNC contour interpolation facets along sidewalls (mm)",
         default=DEFAULT_MACRO_BAND_WIDTH_MM,
         min=0.05,
         soft_min=0.20,
@@ -340,8 +369,8 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_sidewall_param_update,
     )
     facet_deflection_deg: FloatProperty(
-        name="分面偏转 (度)",
-        description="宏观竖向条带绕刀轴的法线偏转角度（度）",
+        name="Facet Deflection (°)",
+        description="Normal tilt angle of vertical macro facets around the tool axis (degrees)",
         default=DEFAULT_FACET_DEFLECTION_DEG,
         min=0.0,
         soft_min=0.0,
@@ -352,8 +381,8 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_sidewall_param_update,
     )
     fine_flute_spacing_mm: FloatProperty(
-        name="细刃纹间距 (毫米)",
-        description="立铣刀侧刃微观进给竖纹的间距（毫米）",
+        name="Fine Flute Pitch (mm)",
+        description="Horizontal spacing of peripheral endmill flute feed marks (mm)",
         default=DEFAULT_FINE_FLUTE_SPACING_MM,
         min=0.005,
         soft_min=0.02,
@@ -364,8 +393,8 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_sidewall_param_update,
     )
     fine_flute_height_um: FloatProperty(
-        name="细刃纹高度 (微米)",
-        description="细刃纹微观凹凸残留高度（微米）",
+        name="Fine Flute Height (µm)",
+        description="Microscopic relief height of peripheral flute marks (µm)",
         default=DEFAULT_FINE_FLUTE_HEIGHT_UM,
         min=0.0,
         soft_min=0.0,
@@ -376,8 +405,8 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_sidewall_param_update,
     )
     sidewall_strength: FloatProperty(
-        name="竖纹强度",
-        description="侧壁竖纹综合法线与凹凸强度",
+        name="Sidewall Strength",
+        description="Combined macro-facet and fine-flute normal intensity on sidewalls",
         default=DEFAULT_SIDEWALL_STRENGTH,
         min=0.0,
         soft_min=0.0,
@@ -388,8 +417,8 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_sidewall_param_update,
     )
     sidewall_reflect_boost: FloatProperty(
-        name="竖纹反光强化",
-        description="增强侧壁竖纹的各向异性金属反光与条带光泽对比",
+        name="Reflection Boost",
+        description="Enhances metallic anisotropy and facet gloss contrast along sidewalls",
         default=DEFAULT_SIDEWALL_REFLECT_BOOST,
         min=0.0,
         max=1.0,
@@ -398,8 +427,8 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_sidewall_param_update,
     )
     stepdown_mm: FloatProperty(
-        name="层切步距 (毫米)",
-        description="多刀轴向分层铣削（Z-Level Step-Down）或球刀等高精加工的层间距（毫米）",
+        name="Z Step-Down (mm)",
+        description="Axial Z-level depth step between multi-pass sidewall cuts (mm)",
         default=DEFAULT_STEPDOWN_MM,
         min=0.05,
         soft_min=0.15,
@@ -410,8 +439,8 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_sidewall_param_update,
     )
     stepdown_strength: FloatProperty(
-        name="层切痕强度",
-        description="侧壁水平分层接刀痕强度（0 为单刀通铣无接刀痕，0.2~0.5 为真实深腔多刀分层痕）",
+        name="Z Step-Down Strength",
+        description="Intensity of horizontal axial depth-cut witness lines (0 = single full-depth pass)",
         default=DEFAULT_STEPDOWN_STRENGTH,
         min=0.0,
         soft_min=0.0,
@@ -422,8 +451,8 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_sidewall_param_update,
     )
     flute_helix_deg: FloatProperty(
-        name="刀刃螺旋角 (度)",
-        description="立铣刀螺旋刃造成的轻微斜向振纹倾角（0° 为纯竖直，15°~35° 为螺旋刃振纹）",
+        name="Flute Helix Angle (°)",
+        description="Diagonal chatter tilt angle from helical endmill flutes (0° = purely vertical)",
         default=DEFAULT_FLUTE_HELIX_DEG,
         min=-45.0,
         max=45.0,
@@ -432,15 +461,217 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         update=_on_object_sidewall_param_update,
     )
 
-    # Runtime cached metadata
-    pocket_face_count: IntProperty(name="凹腔面数", default=0)
-    pocket_group_count: IntProperty(name="凹腔分组数", default=0)
-    pocket_df_valid: BoolProperty(name="距离场有效", default=False)
-    pocket_df_image_name: StringProperty(name="距离场贴图名", default="")
+    # ---- Fillet per-object parameters (independent surface type) ----
+    fillet_mode: EnumProperty(
+        name="Fillet Mode",
+        description="Machining strategy for rounded fillet surfaces",
+        items=[
+            (FILLET_MODE_BALL_NOSE, "Ball-Nose Flowline", "Parallel ball-nose endmill step-over scallop passes along the fillet"),
+            (FILLET_MODE_FORM_CUTTER, "Form Radius Cutter", "Single-pass corner-rounding cutter with transverse flute ticks & polish streaks"),
+        ],
+        default=DEFAULT_FILLET_MODE,
+        update=_on_object_fillet_update,
+    )
+    fillet_swap_uv: BoolProperty(
+        name="Swap Path Direction",
+        description="Toggle between along-fillet flowline passes and cross-arc raster passes",
+        default=False,
+        update=_on_object_fillet_update,
+    )
+    fillet_stepover_mm: FloatProperty(
+        name="Fillet Stepover (mm)",
+        description="Step-over distance between adjacent ball-nose passes across the fillet radius (mm)",
+        default=DEFAULT_FILLET_STEPOVER_MM,
+        min=0.02,
+        soft_min=0.08,
+        soft_max=2.0,
+        max=20.0,
+        precision=2,
+        step=2,
+        update=_on_object_fillet_update,
+    )
+    fillet_scallop_um: FloatProperty(
+        name="Ball Scallop (µm)",
+        description="Ball-nose cusp ridge height between passes (µm)",
+        default=DEFAULT_FILLET_SCALLOP_UM,
+        min=0.0,
+        soft_min=0.0,
+        soft_max=80.0,
+        max=500.0,
+        precision=2,
+        step=50,
+        update=_on_object_fillet_update,
+    )
+    fillet_bluntness: FloatProperty(
+        name="Cusp Bluntness",
+        description="Cross-section sharpness of ball-nose scallop cusps (2.0 = circular ball profile)",
+        default=DEFAULT_FILLET_BLUNTNESS,
+        min=0.2,
+        soft_min=0.6,
+        soft_max=4.0,
+        max=8.0,
+        precision=2,
+        step=5,
+        update=_on_object_fillet_update,
+    )
+    fillet_feed_strength: FloatProperty(
+        name="Micro Feed Marks",
+        description="Intensity of per-tooth micro-feed arcs / transverse flute chatter along the fillet",
+        default=DEFAULT_FILLET_FEED_STRENGTH,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        step=2,
+        update=_on_object_fillet_update,
+    )
+    fillet_feed_pitch_mm: FloatProperty(
+        name="Feed / RPM (mm/tooth)",
+        description="Feed-per-tooth pitch along the fillet sweep direction (mm)",
+        default=DEFAULT_FILLET_FEED_PITCH_MM,
+        min=0.02,
+        soft_min=0.05,
+        soft_max=1.0,
+        max=5.0,
+        precision=2,
+        step=1,
+        update=_on_object_fillet_update,
+    )
+    fillet_normal_strength: FloatProperty(
+        name="Normal Strength",
+        description="Overall bump/normal intensity on fillet surfaces",
+        default=DEFAULT_FILLET_NORMAL_STRENGTH,
+        min=0.0,
+        soft_min=0.0,
+        soft_max=3.0,
+        max=10.0,
+        precision=2,
+        step=5,
+        update=_on_object_fillet_update,
+    )
+    fillet_anisotropy: FloatProperty(
+        name="Anisotropy",
+        description="Curved flowline anisotropic specular highlight strength along fillets",
+        default=DEFAULT_FILLET_ANISOTROPY,
+        min=0.0,
+        max=0.95,
+        precision=2,
+        step=2,
+        update=_on_object_fillet_update,
+    )
 
-    sidewall_face_count: IntProperty(name="侧壁面数", default=0)
-    sidewall_group_count: IntProperty(name="侧壁分组数", default=0)
-    sidewall_uv_valid: BoolProperty(name="竖纹坐标有效", default=False)
+    # ---- Chamfer per-object parameters (independent surface type) ----
+    chamfer_mode: EnumProperty(
+        name="Chamfer Mode",
+        description="Machining strategy for chamfered bevels and countersinks",
+        items=[
+            (CHAMFER_MODE_SINGLE, "Single-Pass Chamfer", "Standard single-pass 45° chamfer mill with helical flute marks & rail streaks"),
+            (CHAMFER_MODE_MULTI, "Multi-Pass Stepped", "Wide bevel cut in multiple parallel step-over passes"),
+        ],
+        default=DEFAULT_CHAMFER_MODE,
+        update=_on_object_chamfer_update,
+    )
+    chamfer_flip_angle: BoolProperty(
+        name="Flip Helix Direction",
+        description="Reverse the diagonal direction of helical chamfer-mill flute marks",
+        default=False,
+        update=_on_object_chamfer_update,
+    )
+    chamfer_stepover_mm: FloatProperty(
+        name="Chamfer Stepover (mm)",
+        description="Step width between parallel passes in Multi-Pass chamfer mode (mm)",
+        default=DEFAULT_CHAMFER_STEPOVER_MM,
+        min=0.05,
+        soft_min=0.10,
+        soft_max=2.5,
+        max=20.0,
+        precision=2,
+        step=5,
+        update=_on_object_chamfer_update,
+    )
+    chamfer_flute_spacing_mm: FloatProperty(
+        name="Flute Feed Pitch (mm)",
+        description="Spacing between per-tooth diagonal chamfer-mill feed ridges along the bevel (mm)",
+        default=DEFAULT_CHAMFER_FLUTE_SPACING_MM,
+        min=0.01,
+        soft_min=0.04,
+        soft_max=1.0,
+        max=10.0,
+        precision=2,
+        step=1,
+        update=_on_object_chamfer_update,
+    )
+    chamfer_flute_height_um: FloatProperty(
+        name="Flute Mark Height (µm)",
+        description="Relief depth of chamfer cutter flute marks (µm)",
+        default=DEFAULT_CHAMFER_FLUTE_HEIGHT_UM,
+        min=0.0,
+        soft_min=0.0,
+        soft_max=15.0,
+        max=200.0,
+        precision=2,
+        step=10,
+        update=_on_object_chamfer_update,
+    )
+    chamfer_helix_deg: FloatProperty(
+        name="Flute Helix Angle (°)",
+        description="Tilt angle of chamfer-mill cutting-edge marks across the bevel width (degrees)",
+        default=DEFAULT_CHAMFER_HELIX_DEG,
+        min=-65.0,
+        max=65.0,
+        precision=1,
+        step=100,
+        update=_on_object_chamfer_update,
+    )
+    chamfer_edge_groove: FloatProperty(
+        name="Longitudinal Edge Marks",
+        description="Fine cutting-edge witness streaks running strictly parallel to the chamfer rail",
+        default=DEFAULT_CHAMFER_EDGE_GROOVE,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        step=2,
+        update=_on_object_chamfer_update,
+    )
+    chamfer_normal_strength: FloatProperty(
+        name="Normal Strength",
+        description="Overall bump/normal intensity on chamfer surfaces",
+        default=DEFAULT_CHAMFER_NORMAL_STRENGTH,
+        min=0.0,
+        soft_min=0.0,
+        soft_max=3.0,
+        max=10.0,
+        precision=2,
+        step=5,
+        update=_on_object_chamfer_update,
+    )
+    chamfer_anisotropy: FloatProperty(
+        name="Anisotropy",
+        description="Bright brushed anisotropic metallic highlight along the chamfer rail",
+        default=DEFAULT_CHAMFER_ANISOTROPY,
+        min=0.0,
+        max=0.95,
+        precision=2,
+        step=2,
+        update=_on_object_chamfer_update,
+    )
+
+    # ---- Runtime cached metadata for all 4 surface types ----
+    pocket_face_count: IntProperty(default=0)
+    pocket_group_count: IntProperty(default=0)
+    pocket_df_valid: BoolProperty(default=False)
+    pocket_df_image_name: StringProperty(default="")
+
+    sidewall_face_count: IntProperty(default=0)
+    sidewall_group_count: IntProperty(default=0)
+    sidewall_uv_valid: BoolProperty(default=False)
+
+    fillet_face_count: IntProperty(default=0)
+    fillet_group_count: IntProperty(default=0)
+    fillet_uv_valid: BoolProperty(default=False)
+
+    chamfer_face_count: IntProperty(default=0)
+    chamfer_group_count: IntProperty(default=0)
+    chamfer_uv_valid: BoolProperty(default=False)
 
 
 CLASSES = (

@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""CNC 刀路生成器 (CNC Toolpath Generator) for Blender 5.2 LTS."""
+"""CNC Toolpath Generator (CNC 刀路生成器) v2.2.0 for Blender 5.2 LTS."""
 
 bl_info = {
-    "name": "CNC 刀路 (CNC Toolpath Generator)",
-    "author": "CNC Toolpath v2.1",
-    "version": (2, 1, 0),
+    "name": "CNC Toolpath Generator (CNC 刀路)",
+    "author": "CNC Toolpath v2.2",
+    "version": (2, 2, 0),
     "blender": (5, 2, 0),
-    "location": "View3D > Sidebar (N) > CNC 刀路",
-    "description": "基于 2D 边界距离场、真实次摆线底刃弧纹、切向各向异性反光与连续侧壁弧长坐标的 CNC 铣削刀纹材质生成器",
+    "location": "View3D > Sidebar (N) > CNC Toolpath",
+    "description": "Physically grounded CNC toolmark shader & geometry generator for Pockets, Sidewalls, Fillets, and Chamfers (EN/ZH/JA)",
     "category": "Material",
 }
 
 import bpy
 from bpy.props import PointerProperty
 
-from . import operators, properties, ui
+from . import operators, properties, translations, ui
 
 
 ALL_CLASSES = (
@@ -25,6 +25,7 @@ ALL_CLASSES = (
 
 
 def register():
+    translations.register_translations()
     for cls in ALL_CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.cnc_toolpath = PointerProperty(type=properties.CNCToolpathSceneSettings)
@@ -38,6 +39,7 @@ def unregister():
         del bpy.types.Scene.cnc_toolpath
     for cls in reversed(ALL_CLASSES):
         bpy.utils.unregister_class(cls)
+    translations.unregister_translations()
 
 
 if __name__ == "__main__":
