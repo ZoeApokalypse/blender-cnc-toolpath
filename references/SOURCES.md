@@ -6,3 +6,6 @@
 - **05_rivcut_pocket_deep-pocket-milling-toolpaths-dedupe-3.png**: 深腔立铣加工特写（展示同心圆弧与摆线开粗刀底扫纹）
 - **09_wayken_chatter_cnc-milling-defect.webp**: CNC 铣削侧壁振纹（Chatter）、螺旋倾角微刃纹与阶梯层切纹实物特写
 - **10_wayken_chatter_burr-free-component-surfaces.webp**: 铝合金面铣飞刀大圆弧交叉扫纹（Face Mill Crosshatch）与平行槽铣实物特写
+- **11_rapiddirect_chamfer_angle-milling-bevel.jpg**: 真实 CNC 虎钳斜面/倒角铣削铝合金微距实物（展示清晰平行的倒角刀刃线与斜向每齿进给微纹）
+- **12_cutterbest_fillet_ballnose-scallop.webp**: 球头立铣刀（Ball Nose End Mill）3D 圆角曲面等高步距残留峰高（Scallop Height）与沿道次光泽特征参考
+- **13_rapiddirect_billet_fillets-and-chamfers.webp**: 真实整体精铣铝合金壳体与阀块实物（展示内/外圆角过渡、螺栓孔 45° 沉头倒角与边缘倒斜反光特征）

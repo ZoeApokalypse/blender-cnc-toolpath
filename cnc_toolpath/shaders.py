@@ -521,8 +521,36 @@ def ensure_pocket_node_group(force_rebuild=False):
     links.new(g_in.outputs["距离场弧长"], along_0_steiner.inputs[0])
     links.new(d_theta_mm.outputs[0], along_0_steiner.inputs[1])
 
-    # Along-path exact arc-length: Mode 0 -> Steiner (S0 + d_pass * Theta), Mode 1 -> a_lin
+    # Exact continuous unwrapped spiral arc-length (ZERO ±pi branch-cut seam, ZERO radial shear!):
+    # On Archimedean spiral r = (w / 2pi) * theta:
+    #   theta_unwrap = 2*pi * floor(u_mod) + phi  (continuous across phi = ±pi!)
+    #   a_spiral     = (w / 4pi) * max(theta_unwrap, 0)^2  ->  da/ds === 1.000, da/dr === 0.000!
+    twopi_k = _new_math(nodes, "MULTIPLY", (-520, -240), val1=2.0 * math.pi)
+    links.new(pass_id_a.outputs[0], twopi_k.inputs[0])
+    theta_unwrap = _new_math(nodes, "ADD", (-360, -240))
+    links.new(twopi_k.outputs[0], theta_unwrap.inputs[0])
+    links.new(phi.outputs[0], theta_unwrap.inputs[1])
+    theta_pos = _new_math(nodes, "MAXIMUM", (-200, -240), val1=0.0)
+    links.new(theta_unwrap.outputs[0], theta_pos.inputs[0])
+    theta_sq = _new_math(nodes, "MULTIPLY", (-40, -240))
+    links.new(theta_pos.outputs[0], theta_sq.inputs[0])
+    links.new(theta_pos.outputs[0], theta_sq.inputs[1])
+    w_over_4pi = _new_math(nodes, "MULTIPLY", (-200, -360), val1=1.0 / (4.0 * math.pi))
+    links.new(safe_step.outputs[0], w_over_4pi.inputs[0])
+    a_spiral = _new_math(nodes, "MULTIPLY", (120, -280))
+    links.new(w_over_4pi.outputs[0], a_spiral.inputs[0])
+    links.new(theta_sq.outputs[0], a_spiral.inputs[1])
+
+    # Smooth center fade for spiral feed arcs so r -> 0 origin never pinches
+    r_over_w = _new_math(nodes, "DIVIDE", (-360, -480))
+    links.new(r_val.outputs[0], r_over_w.inputs[0])
+    links.new(safe_step.outputs[0], r_over_w.inputs[1])
+    mr_spiral_ctr = _new_smoothstep(nodes, (-180, -480), 0.40, 1.15, 0.0, 1.0)
+    links.new(r_over_w.outputs[0], mr_spiral_ctr.inputs["Value"])
+
+    # Along-path exact arc-length: Mode 0 -> Steiner, Mode 1 -> a_lin, Mode 2 -> a_spiral (seamless!)
     along_01 = _link_mix_float(nodes, links, is_ge1.outputs[0], along_0_steiner.outputs[0], a_lin.outputs[0], (140, -40))
+    along_012 = _link_mix_float(nodes, links, is_ge2.outputs[0], along_01, a_spiral.outputs[0], (300, -40))
 
     # Alternating odd/even pass parity (-1 / +1) for zigzag parallel passes & climb/conv sheen
     half_pa = _new_math(nodes, "MULTIPLY", (-160, -140), val1=0.5)
@@ -608,7 +636,7 @@ def ensure_pocket_node_group(force_rebuild=False):
     links.new(dir_sign_cyc, delta_a_signed.inputs[1])
 
     a_cyc = _new_math(nodes, "SUBTRACT", (1680, -260))
-    links.new(along_01, a_cyc.inputs[0])
+    links.new(along_012, a_cyc.inputs[0])
     links.new(delta_a_signed.outputs[0], a_cyc.inputs[1])
 
     cyc_phase = _new_math(nodes, "DIVIDE", (1820, -260))
@@ -648,17 +676,15 @@ def ensure_pocket_node_group(force_rebuild=False):
     lane_taper = _new_math(nodes, "SUBTRACT", (980, 40), val0=1.0)
     links.new(mr_lane_edge.outputs["Result"], lane_taper.inputs[1])
 
-    # Clean visibility mask for cycloidal feed arcs:
-    # Mode 0 (Contour): arc_clean_out (0 at medial axes & 1px wrap seam -> ZERO medial-axis crumpling!)
-    # Mode 1 (Parallel): 1.0 (completely clean everywhere!)
-    # Mode 2 (Spiral): 0.0 (zero branch-cut seam!)
+    # Clean visibility mask for cycloidal feed arcs across ALL Branch-A modes:
+    # Mode 0 (Contour): arc_clean_out (0 at medial axes & 1px wrap seam)
+    # Mode 1 (Parallel): 1.0 (completely clean everywhere)
+    # Mode 2 (Spiral): mr_spiral_ctr (seamless unwrapped spiral arcs, faded cleanly only at r -> 0!)
     arc_vis_01 = _link_mix_float(nodes, links, is_ge1.outputs[0], arc_clean_out, one_const.outputs[0], (1040, 180))
-    arc_vis_mask = _new_math(nodes, "MULTIPLY", (1200, 180))
-    links.new(arc_vis_01, arc_vis_mask.inputs[0])
-    links.new(not_spiral.outputs[0], arc_vis_mask.inputs[1])
+    arc_vis_mask = _link_mix_float(nodes, links, is_ge2.outputs[0], arc_vis_01, mr_spiral_ctr.outputs["Result"], (1200, 180))
 
     arc_vis_taper = _new_math(nodes, "MULTIPLY", (1340, 120))
-    links.new(arc_vis_mask.outputs[0], arc_vis_taper.inputs[0])
+    links.new(arc_vis_mask, arc_vis_taper.inputs[0])
     links.new(lane_taper.outputs[0], arc_vis_taper.inputs[1])
 
     # Amplitude of cycloidal micro-milling arcs driven by `底刃进给弧纹` (and subtly enhanced by `刀纹写实度`)
@@ -784,8 +810,87 @@ def ensure_pocket_node_group(force_rebuild=False):
     links.new(a_trail.outputs[0], ph_trail.inputs[0])
     links.new(arc_pitch, ph_trail.inputs[1])
 
-    h_lead, _, _ = _scallop_profile(nodes, links, ph_lead.outputs[0], blunt_safe.outputs[0], 760, -1240)
+    h_lead, t_lead, p_lead = _scallop_profile(nodes, links, ph_lead.outputs[0], blunt_safe.outputs[0], 760, -1240)
     h_trail, _, _ = _scallop_profile(nodes, links, ph_trail.outputs[0], blunt_safe.outputs[0], 760, -1480)
+
+    # =========================================================================
+    # ORTHOGONAL MICRO CYCLOIDAL FEED ARCS FOR TROCHOIDAL (Mode 4) & FACE MILL (Mode 3)
+    # Exact physical arc-length along circular crescent sweep:
+    #   a_crescent = rad_c * arcsin(clamp(s_loc / rad_c, -0.95, 0.95))
+    # (Exact 1.0 mm/mm speed along crescent AND zero shear across arc_pitch!)
+    # =========================================================================
+    sb_raw = _new_math(nodes, "DIVIDE", (600, -1680))
+    links.new(s_loc.outputs[0], sb_raw.inputs[0])
+    links.new(rad_c.outputs[0], sb_raw.inputs[1])
+    sb_hi = _new_math(nodes, "MINIMUM", (740, -1680), val1=0.95)
+    links.new(sb_raw.outputs[0], sb_hi.inputs[0])
+    sb_cl = _new_math(nodes, "MAXIMUM", (880, -1680), val1=-0.95)
+    links.new(sb_hi.outputs[0], sb_cl.inputs[0])
+    beta_b = _new_math(nodes, "ARCSINE", (1020, -1680))
+    links.new(sb_cl.outputs[0], beta_b.inputs[0])
+    a_crescent = _new_math(nodes, "MULTIPLY", (1160, -1680))
+    links.new(rad_c.outputs[0], a_crescent.inputs[0])
+    links.new(beta_b.outputs[0], a_crescent.inputs[1])
+
+    p_b_c = _new_math(nodes, "SUBTRACT", (960, -1820), val1=0.5)
+    links.new(p_lead, p_b_c.inputs[0])
+    s_loc_b = _new_math(nodes, "MULTIPLY", (1100, -1820))
+    links.new(p_b_c.outputs[0], s_loc_b.inputs[0])
+    links.new(arc_pitch, s_loc_b.inputs[1])
+
+    r_sub_b0 = _new_math(nodes, "MULTIPLY", (960, -1960), val1=0.85)
+    links.new(arc_pitch, r_sub_b0.inputs[0])
+    r_sub_b = _new_math(nodes, "MAXIMUM", (1100, -1960), val1=0.01)
+    links.new(r_sub_b0.outputs[0], r_sub_b.inputs[0])
+
+    qb_raw = _new_math(nodes, "DIVIDE", (1240, -1880))
+    links.new(s_loc_b.outputs[0], qb_raw.inputs[0])
+    links.new(r_sub_b.outputs[0], qb_raw.inputs[1])
+    qb_hi = _new_math(nodes, "MINIMUM", (1380, -1880), val1=0.95)
+    links.new(qb_raw.outputs[0], qb_hi.inputs[0])
+    qb_cl = _new_math(nodes, "MAXIMUM", (1520, -1880), val1=-0.95)
+    links.new(qb_hi.outputs[0], qb_cl.inputs[0])
+
+    qb_sq = _new_math(nodes, "MULTIPLY", (1660, -1820))
+    links.new(qb_cl.outputs[0], qb_sq.inputs[0])
+    links.new(qb_cl.outputs[0], qb_sq.inputs[1])
+    qb_1m = _new_math(nodes, "SUBTRACT", (1800, -1820), val0=1.0)
+    links.new(qb_sq.outputs[0], qb_1m.inputs[1])
+    qb_1ms = _new_math(nodes, "MAXIMUM", (1920, -1820), val1=0.01)
+    links.new(qb_1m.outputs[0], qb_1ms.inputs[0])
+    qb_sqrt = _new_math(nodes, "SQRT", (2040, -1820))
+    links.new(qb_1ms.outputs[0], qb_sqrt.inputs[0])
+    tb_circ = _new_math(nodes, "MULTIPLY", (2180, -1820))
+    links.new(r_sub_b.outputs[0], tb_circ.inputs[0])
+    links.new(qb_sqrt.outputs[0], tb_circ.inputs[1])
+
+    qb_ang = _new_math(nodes, "ARCSINE", (1660, -1960))
+    links.new(qb_cl.outputs[0], qb_ang.inputs[0])
+    tb_skew = _new_math(nodes, "MULTIPLY", (1840, -1960))
+    links.new(cyc_k.outputs[0], tb_skew.inputs[0])
+    links.new(qb_ang.outputs[0], tb_skew.inputs[1])
+
+    delta_ab = _new_math(nodes, "ADD", (2320, -1880))
+    links.new(tb_circ.outputs[0], delta_ab.inputs[0])
+    links.new(tb_skew.outputs[0], delta_ab.inputs[1])
+
+    a_cyc_b = _new_math(nodes, "SUBTRACT", (2460, -1760))
+    links.new(a_crescent.outputs[0], a_cyc_b.inputs[0])
+    links.new(delta_ab.outputs[0], a_cyc_b.inputs[1])
+
+    cyc_phase_b = _new_math(nodes, "DIVIDE", (2600, -1760))
+    links.new(a_cyc_b.outputs[0], cyc_phase_b.inputs[0])
+    links.new(fz_safe.outputs[0], cyc_phase_b.inputs[1])
+
+    h_cyc_bp, _, _ = _scallop_profile(nodes, links, cyc_phase_b.outputs[0], cyc_exp.outputs[0], 2740, -1760)
+    h_cyc_bc = _new_math(nodes, "SUBTRACT", (3420, -1760), val1=0.5)
+    links.new(h_cyc_bp, h_cyc_bc.inputs[0])
+
+    # Zero-spike taper on BOTH crescent cusp ridge AND outer trochoidal lane seam
+    mr_lead_edge = _new_smoothstep(nodes, (2460, -1580), 0.84, 0.99, 0.0, 1.0)
+    links.new(t_lead, mr_lead_edge.inputs["Value"])
+    taper_lead = _new_math(nodes, "SUBTRACT", (2660, -1580), val0=1.0)
+    links.new(mr_lead_edge.outputs["Result"], taper_lead.inputs[1])
 
     lf_2 = _new_math(nodes, "MULTIPLY", (-340, -1100), val1=2.0)
     links.new(lane_frac.outputs[0], lf_2.inputs[0])
@@ -822,7 +927,34 @@ def ensure_pocket_node_group(force_rebuild=False):
     links.new(h_tr_main.outputs[0], h_troch.inputs[0])
     links.new(lane_seam_tr.outputs[0], h_troch.inputs[1])
 
-    h_branch_b = _link_mix_float(nodes, links, is_ge4.outputs[0], h_fm.outputs[0], h_troch.outputs[0], (1860, -1200))
+    h_branch_b_base = _link_mix_float(nodes, links, is_ge4.outputs[0], h_fm.outputs[0], h_troch.outputs[0], (1860, -1200))
+
+    # Taper at outer lane seam so feed arcs never spike across trochoidal/face-mill lane edges
+    mr_lane_b_edge = _new_smoothstep(nodes, (2460, -1420), 0.88, 0.99, 0.0, 1.0)
+    links.new(lf_safe.outputs[0], mr_lane_b_edge.inputs["Value"])
+    taper_lane_b = _new_math(nodes, "SUBTRACT", (2660, -1420), val0=1.0)
+    links.new(mr_lane_b_edge.outputs["Result"], taper_lane_b.inputs[1])
+    taper_b_all = _new_math(nodes, "MULTIPLY", (2840, -1500))
+    links.new(taper_lead.outputs[0], taper_b_all.inputs[0])
+    links.new(taper_lane_b.outputs[0], taper_b_all.inputs[1])
+
+    # Face Mill gets 0.65x subtle per-insert micro-arcs; Trochoidal gets full 1.0x orthogonal endmill feed arcs!
+    fm_gain = _new_math(nodes, "ADD", (2660, -1260), val0=0.65, val1=0.0)
+    mode_b_gain = _link_mix_float(nodes, links, is_ge4.outputs[0], fm_gain.outputs[0], one_const.outputs[0], (2840, -1300))
+    amp_b1 = _new_math(nodes, "MULTIPLY", (3020, -1400))
+    links.new(arc_amp_raw.outputs[0], amp_b1.inputs[0])
+    links.new(taper_b_all.outputs[0], amp_b1.inputs[1])
+    amp_b2 = _new_math(nodes, "MULTIPLY", (3200, -1460))
+    links.new(amp_b1.outputs[0], amp_b2.inputs[0])
+    links.new(mode_b_gain, amp_b2.inputs[1])
+
+    h_cyc_b_final = _new_math(nodes, "MULTIPLY", (3560, -1620))
+    links.new(h_cyc_bc.outputs[0], h_cyc_b_final.inputs[0])
+    links.new(amp_b2.outputs[0], h_cyc_b_final.inputs[1])
+
+    h_branch_b = _new_math(nodes, "ADD", (2020, -1200))
+    links.new(h_branch_b_base, h_branch_b.inputs[0])
+    links.new(h_cyc_b_final.outputs[0], h_branch_b.inputs[1])
 
     # Arc 2D tangent for Modes 3 & 4
     ts_b = _new_math(nodes, "DIVIDE", (420, -1820))
@@ -855,7 +987,7 @@ def ensure_pocket_node_group(force_rebuild=False):
     links.new(b4.outputs[0], tv_b.inputs[1])
 
     # ---- Select Height, Pass ID, and 2D Tangent across all 5 modes ----
-    h_mode = _link_mix_float(nodes, links, is_ge3.outputs[0], h_branch_a.outputs[0], h_branch_b, (1360, 240))
+    h_mode = _link_mix_float(nodes, links, is_ge3.outputs[0], h_branch_a.outputs[0], h_branch_b.outputs[0], (1360, 240))
     pass_id = _link_mix_float(nodes, links, is_ge3.outputs[0], pass_id_a.outputs[0], pass_id_b.outputs[0], (1360, 40))
 
     tu_01 = _link_mix_float(nodes, links, is_ge1.outputs[0], tu_0.outputs[0], tu_1.outputs[0], (-520, 960))
