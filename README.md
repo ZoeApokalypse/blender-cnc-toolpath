@@ -2,21 +2,36 @@
 
 ![CNC Toolpath Generator Showcase](CNC_machining_marks.jpg)
 
-A physically grounded procedural CNC machining toolmark generator addon for **Blender 5.2 LTS** (Cycles & EEVEE), featuring exact 2D Signed Distance Field (SDF) contour baking, non-circular cycloidal bottom-cutter feed arcs, per-island harmonic ribbon unwrapping, non-destructive BSDF blending, and native **English / 简体中文 / 日本語** UI localization.
+A physically grounded procedural CNC machining & horological decorative toolmark generator addon for **Blender 5.2 LTS** (Cycles & EEVEE), featuring exact 2D Signed Distance Field (SDF) contour baking, non-circular cycloidal bottom-cutter feed arcs, infinite-resolution procedural decorative finishes (Perlage, Côtes de Genève, Circular CD / Snailing / Sunburst, Guilloché Waves, Peacock Fan Scales, Clous de Paris), per-island harmonic ribbon unwrapping, non-destructive BSDF blending, and native **English / 简体中文 / 日本語** UI localization.
 
-一款面向 **Blender 5.2 LTS** 的物理级 CNC 机加工刀纹生成插件。通过亚像素 2D 距离场烘焙、真实非正圆次摆线底刃进给弧纹、调和条带展开与无损着色器叠加，快速还原铝件/金属件在精铣、飞刀面铣、摆线开粗、侧壁、圆角与倒角等工艺下的真实金属切削质感。
+一款面向 **Blender 5.2 LTS** 的物理级 CNC 机加工与高级制表艺术装饰刀纹生成插件。支持亚像素 2D 距离场烘焙、真实非正圆次摆线底刃进给弧纹、无需烘焙的纯程序化制表装饰纹路（鱼鳞纹、日内瓦波纹、同心 CD/蜗牛/太阳纹、机刻波浪与麦粒纹、孔雀扇鳞纹、巴黎钉纹）、调和条带展开与无损着色器叠加，快速还原铝件、腕表及精密金属件的真实切削与艺术装饰质感。
+
+---
+
+## Decorative Finish Showcase / 装饰面工艺展示 (v2.4.0)
+
+![Decorative Finish 12-Pattern Horology Showcase](CNC_decorative_showcase.jpg)
+
+*From top-left to bottom-right — Row 1: Linear Perlage, Circular Watch-Plate Perlage, Straight Côtes de Genève, Circular Côtes de Genève · Row 2: Watchback CD Turning (0°), Horological Snailing (45°), Radial Sunburst (90°), Linear Guilloché Water Waves · Row 3: Radial Solar Guilloché, Barleycorn (Grain d'Orge), Peacock Fan Scales (Seigaiha), Clous de Paris (Hobnail).*
 
 ---
 
 ## Features / 核心特性
 
-- **5 Independent Per-Object Surface Types / 五大独立单物体加工类型**
+- **6 Independent Per-Object Surface Types / 六大独立单物体加工类型**
   - **Pocket (`凹腔` / `_刀路`)** & **Flat Face (`平面` / `_平面`)**: Separate UV maps and EXR distance-field caches so inner recessed pockets and outer planar faces run independent strategies on the same mesh. Supports **5 real-world milling modes**:
     - `Contour Offset` (沿边轮廓)
     - `Parallel Finish` (平行往复)
     - `Continuous Spiral` (连续螺旋)
     - `Face Mill` (面铣飞刀 + 后刀面交叉网纹)
     - `Trochoidal HSM` (摆线动态开粗)
+  - **Decorative Finish (`装饰面` / `_装饰`)** *(New in v2.4.0)*: Pure procedural, infinite-resolution artistic CNC & Haute Horlogerie patterns (zero EXR bake required, live real-time tuning) with centroid-centered physical millimeter coordinates per island and MikkTSpace-free world-space tangent frames (`CNC_Decorative_U`). Supports **6 modes**:
+    - `Perlage (Fish Scale)` (鱼鳞纹 / 珍珠纹 — true 12-tap painter's-order overlapping circles in linear rows or concentric watch-plate rings)
+    - `Côtes de Genève` (日内瓦波纹 — straight & seamless circular stripes with sweeping cup-wheel micro-arcs, velvety satin crown, and crisp borders)
+    - `Circular CD / Sunburst` (表背同心 CD 纹 / 蜗牛纹 / 太阳纹 — seamless continuous `Swirl / Ray Angle` from `0°` CD turning → `45°` Snailing → `90°` Radial Sunburst with zero `±π` seam)
+    - `Guilloché Waves` (机刻波浪纹 — linear flowing Vagues & radial solar waves, plus `Wave Interlace` for diamond Barleycorn / Grain d'Orge moiré)
+    - `Peacock Fan Scales` (孔雀扇鳞纹 — layered Seigaiha sculpted overlapping fan arches)
+    - `Clous de Paris (Hobnail)` (巴黎钉纹 — 45° diamond-cut pyramidal hobnail grid with alternating diagonal facet anisotropy)
   - **Sidewall (`侧壁` / `_竖纹`)**: Per-island SVD auto-detection of the exact spindle axis (`Auto (Pocket Axis)` + manual `±X/±Y/±Z`), world-space orthogonal tangent projection (zero MikkTSpace corner flips), macro contour facets, helical peripheral flute marks, and Z-level step-down witness lines.
   - **Fillet (`圆角` / `_圆角`)**: Two-rail harmonic Laplace unwrapping on triangulated CAD meshes with `Ball-Nose Flowline` (球刀等高流线) and `Form Radius Cutter` (成型圆角刀) modes.
   - **Chamfer (`倒角` / `_倒角`)**: `Single-Pass Chamfer` (45° helical flute marks + longitudinal edge witness grooves) and `Multi-Pass Stepped` modes.
@@ -24,11 +39,13 @@ A physically grounded procedural CNC machining toolmark generator addon for **Bl
   - True non-circular **cycloidal bottom-cutter feed arcs** controlled by `Feed / RPM (mm/tooth)` across all 5 planar modes.
   - Independent `Junction Mark` (交汇接刀痕) control strictly confined to converging medial axes.
   - **Non-destructive Universal BSDF Sync**: Works with **Metallic BSDF**, **Principled BSDF**, **Glossy BSDF**, and multi-BSDF `Mix Shader` trees while preserving pre-linked Normal/Bump maps, CurveMappings, hemisphere-aligned Tangents, Screen-blended Anisotropy, and strictly zero-mean symmetric Roughness blending.
-- **Per-Object Isolation & Custom Presets / 单物体隔离与自定义预设**
+- **Per-Object Isolation & 11 Built-In + Custom Presets / 单物体隔离与预设系统**
   - Surfaces of the same type on the same object share parameters across multiple material slots, while different objects (including `Shift+D` duplicates) stay completely isolated.
-  - Built-in machining presets plus persistent custom JSON preset Save (`+`) / Delete (`-`).
+  - **11 built-in presets** (7 CNC machining + 4 horological decorative presets: *Horology Perlage*, *Côtes de Genève Stripes*, *Watchback Circular CD*, *Solar Guilloché Waves*) plus persistent custom JSON preset Save (`+`) / Delete (`-`) covering all 6 surface types.
 - **Native Trilingual UI / 原生中·英·日三语联动**
-  - Automatically follows Blender `Preferences > Interface > Language` (`en_US`, `zh_HANS`, `ja_JP`).
+  - Symmetric 2×3 surface selector automatically following Blender `Preferences > Interface > Language` (`en_US`, `zh_HANS`, `ja_JP`).
+- **Real-World Reference Library / 真实参考图库**
+  - Curated horological and decorative metalworking macro photographs documented in [`references/decorative/SOURCES.md`](references/decorative/SOURCES.md).
 
 ---
 
@@ -46,9 +63,9 @@ A physically grounded procedural CNC machining toolmark generator addon for **Bl
 
 1. Select a mesh object and enter **Edit Mode (`Tab`)**.
 2. Select target faces (or use the built-in **Smart Select** helpers: `Coplanar`, `Sidewalls`, `Fillets`, `Chamfers`).
-3. Click one of the 5 assignment buttons: **`Pocket`**, **`Flat Face`**, **`Sidewall`**, **`Fillet`**, or **`Chamfer`**.
+3. Click one of the 6 assignment buttons: **`Pocket`**, **`Flat Face`**, **`Decorative Finish`**, **`Sidewall`**, **`Fillet`**, or **`Chamfer`**.
 4. Switch back to **Object Mode** and tune parameters live in the corresponding surface tab, or apply/save a **Machining Preset**.
-5. After editing your base material, click **`Resync Base Material`** to sync updates non-destructively while keeping all CNC toolmark wiring intact.
+5. After editing your base material, click **`Resync Base Material`** to sync updates non-destructively while keeping all CNC & decorative toolmark wiring intact.
 
 ---
 
