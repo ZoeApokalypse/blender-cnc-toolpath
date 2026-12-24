@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Shared constants and identifiers for the CNC Toolpath addon (v2.0)."""
+
+ADDON_VERSION = "2.1.0"
+PANEL_CATEGORY = "CNC 刀路"
+PANEL_LABEL = "CNC 刀路"
+
+# Material name suffixes
+POCKET_MAT_SUFFIX = "_刀路"
+SIDEWALL_MAT_SUFFIX = "_竖纹"
+
+# Custom properties stored on derived materials
+PROP_MAT_KIND = "cnc_toolpath_kind"          # "POCKET" or "SIDEWALL"
+PROP_BASE_MAT = "cnc_toolpath_base_mat"      # Original base material name
+PROP_OWNER_OBJ = "cnc_toolpath_owner_obj"    # Owning object name (for multi-object base mat sharing)
+
+# UV Layer names (non-destructive: leaves user's existing UVMap untouched)
+UV_POCKET_DF = "CNC_Pocket_DF_UV"
+UV_POCKET_LOCAL = "CNC_Pocket_LocalXY"
+UV_SIDEWALL = "CNC_Sidewall_UV"
+
+# Shared shader node group names
+NG_POCKET_NAME = "CNC 凹腔刀路法线"
+NG_SIDEWALL_NAME = "CNC 侧壁竖纹法线"
+
+# Node names inside derived materials (tagged with custom property so lookup never breaks)
+NODE_TAG_PROP = "cnc_toolpath_node_role"
+ROLE_POCKET_GROUP = "POCKET_GROUP"
+ROLE_POCKET_DF_IMG = "POCKET_DF_IMAGE"
+ROLE_POCKET_DF_IMG_AUX = "POCKET_DF_IMAGE_AUX"
+ROLE_POCKET_DF_UV = "POCKET_DF_UV"
+ROLE_POCKET_DF_UV_AUX = "POCKET_DF_UV_AUX"
+ROLE_POCKET_LOCAL_UV = "POCKET_LOCAL_UV"
+ROLE_POCKET_TANGENT = "POCKET_LOCAL_TANGENT"
+ROLE_POCKET_ROUGH_BASE = "POCKET_ROUGH_BASE"
+ROLE_POCKET_ROUGH_ADD = "POCKET_ROUGH_ADD"
+ROLE_POCKET_ANISO_MAX = "POCKET_ANISO_MAX"
+
+ROLE_SIDEWALL_GROUP = "SIDEWALL_GROUP"
+ROLE_SIDEWALL_UV = "SIDEWALL_UV"
+ROLE_SIDEWALL_TANGENT = "SIDEWALL_TANGENT"
+ROLE_SIDEWALL_BEVEL = "SIDEWALL_BEVEL"
+ROLE_SIDEWALL_ROUGH_BASE = "SIDEWALL_ROUGH_BASE"
+ROLE_SIDEWALL_ROUGH_ADD = "SIDEWALL_ROUGH_ADD"
+ROLE_SIDEWALL_ANISO_MAX = "SIDEWALL_ANISO_MAX"
+
+# Pocket modes (5 real-world CNC floor/face milling strategies)
+POCKET_MODE_CONTOUR = "CONTOUR"
+POCKET_MODE_PARALLEL = "PARALLEL"
+POCKET_MODE_SPIRAL = "SPIRAL"
+POCKET_MODE_FACE_MILL = "FACE_MILL"
+POCKET_MODE_TROCHOIDAL = "TROCHOIDAL"
+
+POCKET_MODE_INDEX = {
+    POCKET_MODE_CONTOUR: 0.0,
+    POCKET_MODE_PARALLEL: 1.0,
+    POCKET_MODE_SPIRAL: 2.0,
+    POCKET_MODE_FACE_MILL: 3.0,
+    POCKET_MODE_TROCHOIDAL: 4.0,
+}
+
+# Sidewall axes
+SIDEWALL_AXIS_VECTORS = {
+    "+Z": (0.0, 0.0, 1.0),
+    "-Z": (0.0, 0.0, -1.0),
+    "+X": (1.0, 0.0, 0.0),
+    "-X": (-1.0, 0.0, 0.0),
+    "+Y": (0.0, 1.0, 0.0),
+    "-Y": (0.0, -1.0, 0.0),
+}
+
+# Default global pocket parameters
+DEFAULT_GROUP_RESOLUTION = "2048"
+DEFAULT_STEPOVER_MM = 1.35
+DEFAULT_SCALLOP_HEIGHT_UM = 65.0
+DEFAULT_NORMAL_STRENGTH = 1.00
+DEFAULT_CUTTER_BLUNTNESS = 2.00
+DEFAULT_REALISM = 0.12
+DEFAULT_POCKET_ANISOTROPY = 0.58
+DEFAULT_FEED_ARC_STRENGTH = 0.35
+DEFAULT_FEED_PER_TOOTH_MM = 0.22
+DEFAULT_JUNCTION_MARK_STRENGTH = 0.00
+DEFAULT_CORNER_SMOOTH_MM = 0.0
+
+# Default per-object face-mill / trochoidal parameters
+DEFAULT_CUTTER_DIAMETER_MM = 24.0
+DEFAULT_FEED_PITCH_MM = 0.45
+DEFAULT_TRAILING_CROSSHATCH = 0.40
+
+# Default per-object sidewall parameters
+DEFAULT_SIDEWALL_AXIS = "+Z"
+DEFAULT_MACRO_BAND_WIDTH_MM = 3.00
+DEFAULT_FACET_DEFLECTION_DEG = 2.50
+DEFAULT_FINE_FLUTE_SPACING_MM = 0.12
+DEFAULT_FINE_FLUTE_HEIGHT_UM = 1.60
+DEFAULT_SIDEWALL_STRENGTH = 1.35
+DEFAULT_SIDEWALL_REFLECT_BOOST = 0.55
+DEFAULT_STEPDOWN_MM = 2.50
+DEFAULT_STEPDOWN_STRENGTH = 0.25
+DEFAULT_FLUTE_HELIX_DEG = 0.0
+
+# Maximum total atlas dimension (keeps VRAM & bake time fast even with many groups)
+MAX_ATLAS_DIM = 4096
+MIN_TILE_DIM = 128

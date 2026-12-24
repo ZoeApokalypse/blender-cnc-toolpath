@@ -1,0 +1,19 @@
+# Python & Blender bytecode / cache
+__pycache__/
+*.py[cod]
+*$py.class
+cnc_toolpath_cache/
+
+# Blender backup & temporary files
+*.blend1
+*.blend2
+未命名.blend
+
+# Large binary test assets & build zip artifacts
+MP9_UV.blend
+*.mp4
+*.zip
+
+# OS junk
+.DS_Store
+Thumbs.db
