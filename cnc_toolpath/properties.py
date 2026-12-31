@@ -4,6 +4,7 @@
 import bpy
 from bpy.props import (
     BoolProperty,
+    CollectionProperty,
     EnumProperty,
     FloatProperty,
     IntProperty,
@@ -85,6 +86,7 @@ from .constants import (
     DEFAULT_TRAILING_CROSSHATCH,
     FILLET_MODE_BALL_NOSE,
     FILLET_MODE_FORM_CUTTER,
+    GROUP_OVERRIDE_INHERIT,
     POCKET_MODE_CONTOUR,
     POCKET_MODE_FACE_MILL,
     POCKET_MODE_PARALLEL,
@@ -96,6 +98,8 @@ from .geometry_pocket import (
     bake_object_pocket_distance_field,
     get_flat_material_indices,
     get_pocket_material_indices,
+    is_suppressing_group_updates,
+    sync_object_group_cfg_attribute,
 )
 from .geometry_sidewall import build_object_sidewall_uvs
 from .presets import get_preset_enum_items
@@ -137,6 +141,18 @@ _CUTTING_ORDER_ITEMS = [
     (CUTTING_ORDER_INSIDE_OUT, "Inside-Out", "Cut neat regularized inner core outward; final outer contour passes wrap bosses/holes and overwrite inner passes", "", 1),
 ]
 
+_GROUP_CONTOUR_METHOD_ITEMS = [
+    (GROUP_OVERRIDE_INHERIT, "Follow Object", "Inherit the object-level Contour Algorithm", "", 0),
+    (CONTOUR_METHOD_CLASSIC, "Classic Distance Field", "Concentric Euclidean distance field (fixed outer corner centers)", "", 1),
+    (CONTOUR_METHOD_CAM_RADIUS, "CAM Constant Corner Radius", "Real CAM rolling-ball contour offset: constant corner radius with moving arc centers", "", 2),
+]
+
+_GROUP_CUTTING_ORDER_ITEMS = [
+    (GROUP_OVERRIDE_INHERIT, "Follow Object", "Inherit the object-level Cutting Order", "", 0),
+    (CUTTING_ORDER_OUTSIDE_IN, "Outside-In", "Cut from outer wall inward; each inner pass clips the previous outer pass", "", 1),
+    (CUTTING_ORDER_INSIDE_OUT, "Inside-Out", "Cut neat regularized inner core outward; outer contour passes overwrite inner passes", "", 2),
+]
+
 _RESOLUTION_ITEMS = [
     ("512", "512", "512 px (Fastest)"),
     ("1024", "1024", "1024 px"),
@@ -165,6 +181,12 @@ def _on_object_pocket_df_mode_update(self, context):
         obj.cnc_toolpath.pocket_df_valid = False
 
 
+def _on_object_pocket_df_dirty(self, context):
+    obj = getattr(self, "id_data", None)
+    if obj is not None and hasattr(obj, "cnc_toolpath"):
+        obj.cnc_toolpath.pocket_df_valid = False
+
+
 def _on_object_flat_update(self, context):
     obj = getattr(self, "id_data", None)
     scene = context.scene if context else None
@@ -183,6 +205,78 @@ def _on_object_flat_df_mode_update(self, context):
         push_object_flat_params(obj, scene)
     else:
         obj.cnc_toolpath.flat_df_valid = False
+
+
+def _on_object_flat_df_dirty(self, context):
+    obj = getattr(self, "id_data", None)
+    if obj is not None and hasattr(obj, "cnc_toolpath"):
+        obj.cnc_toolpath.flat_df_valid = False
+
+
+def _on_face_group_name_update(self, context):
+    if is_suppressing_group_updates():
+        return
+    self.custom_name = True
+
+
+def _on_face_group_df_update(self, context):
+    if is_suppressing_group_updates():
+        return
+    obj = getattr(self, "id_data", None)
+    scene = context.scene if context else None
+    if obj is None or obj.type != "MESH" or scene is None:
+        return
+    is_flat = (self.kind == "FLAT")
+    has_slots = bool(get_flat_material_indices(obj) if is_flat else get_pocket_material_indices(obj))
+    if not has_slots:
+        return
+
+    was_edit = (obj.mode == "EDIT")
+    if was_edit:
+        try:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        except Exception:
+            if is_flat:
+                obj.cnc_toolpath.flat_df_valid = False
+            else:
+                obj.cnc_toolpath.pocket_df_valid = False
+            return
+
+    if is_flat:
+        res = bake_object_flat_distance_field(obj, scene)
+        update_flat_material_image(obj, res.get("image"), scene)
+        push_object_flat_params(obj, scene)
+    else:
+        res = bake_object_pocket_distance_field(obj, scene)
+        update_pocket_material_image(obj, res.get("image"), scene)
+        push_object_pocket_params(obj, scene)
+
+    if was_edit:
+        try:
+            bpy.ops.object.mode_set(mode="EDIT")
+        except Exception:
+            pass
+
+
+def _on_face_group_radius_dirty(self, context):
+    if is_suppressing_group_updates():
+        return
+    obj = getattr(self, "id_data", None)
+    if obj is None or not hasattr(obj, "cnc_toolpath"):
+        return
+    if self.kind == "FLAT":
+        obj.cnc_toolpath.flat_df_valid = False
+    else:
+        obj.cnc_toolpath.pocket_df_valid = False
+
+
+def _on_face_group_live_update(self, context):
+    if is_suppressing_group_updates():
+        return
+    obj = getattr(self, "id_data", None)
+    if obj is None or obj.type != "MESH":
+        return
+    sync_object_group_cfg_attribute(obj, kind=self.kind)
 
 
 def _on_object_sidewall_param_update(self, context):
@@ -251,6 +345,74 @@ class CNCToolpathSceneSettings(bpy.types.PropertyGroup):
     )
 
 
+class CNCToolpathFaceGroupItem(bpy.types.PropertyGroup):
+    """Per-linked-flat face group CAM override on the same object & same surface type (Pocket or Flat)."""
+
+    name: StringProperty(
+        name="Group Name",
+        default="#1",
+        update=_on_face_group_name_update,
+    )
+    custom_name: BoolProperty(default=False)
+    kind: StringProperty(default="POCKET")
+    group_index: IntProperty(default=0)
+    face_count: IntProperty(default=0)
+    area_mm2: FloatProperty(default=0.0)
+    center_x: FloatProperty(default=0.0)
+    center_y: FloatProperty(default=0.0)
+    center_z: FloatProperty(default=0.0)
+    normal_x: FloatProperty(default=0.0)
+    normal_y: FloatProperty(default=0.0)
+    normal_z: FloatProperty(default=1.0)
+
+    contour_method: EnumProperty(
+        name="Contour Algorithm",
+        description="Override Classic Distance Field vs CAM Constant Corner Radius strictly for this linked-flat face group",
+        items=_GROUP_CONTOUR_METHOD_ITEMS,
+        default=GROUP_OVERRIDE_INHERIT,
+        update=_on_face_group_df_update,
+    )
+    use_custom_corner_radius: BoolProperty(
+        name="Custom Corner Radius",
+        description="Override CAM turning corner radius strictly for this face group",
+        default=False,
+        update=_on_face_group_df_update,
+    )
+    corner_radius_mm: FloatProperty(
+        name="CAM Corner Radius (mm)",
+        description="Turning corner arc radius for this linked-flat face group (click Refresh after changing)",
+        default=DEFAULT_CORNER_RADIUS_MM,
+        min=0.2,
+        soft_min=0.5,
+        soft_max=8.0,
+        max=25.0,
+        precision=2,
+        step=10,
+        update=_on_face_group_radius_dirty,
+    )
+    cutting_order: EnumProperty(
+        name="Cutting Order",
+        description="Live real-time Outside-In / Inside-Out cutting direction override strictly for this face group",
+        items=_GROUP_CUTTING_ORDER_ITEMS,
+        default=GROUP_OVERRIDE_INHERIT,
+        update=_on_face_group_live_update,
+    )
+    use_custom_outer_passes: BoolProperty(
+        name="Custom Outer Passes",
+        description="Override Outer Finish Passes count strictly for this face group",
+        default=False,
+        update=_on_face_group_live_update,
+    )
+    outer_finish_passes: IntProperty(
+        name="Outer Finish Passes",
+        description="Number of outer contour finish passes overwriting the regularized inner core on this face group",
+        default=DEFAULT_OUTER_FINISH_PASSES,
+        min=0,
+        max=8,
+        update=_on_face_group_live_update,
+    )
+
+
 class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
     """Per-object CNC machining settings: same type on the same object shares settings;
     different objects are 100% independent across all 5 surface types!
@@ -283,6 +445,7 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         max=25.0,
         precision=2,
         step=10,
+        update=_on_object_pocket_df_dirty,
     )
     cutting_order: EnumProperty(
         name="Cutting Order",
@@ -379,6 +542,7 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         max=10.0,
         precision=2,
         step=5,
+        update=_on_object_pocket_df_dirty,
     )
     stepover_mm: FloatProperty(
         name="Stepover (mm)",
@@ -530,6 +694,7 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         max=25.0,
         precision=2,
         step=10,
+        update=_on_object_flat_df_dirty,
     )
     flat_cutting_order: EnumProperty(
         name="Cutting Order",
@@ -626,6 +791,7 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         max=10.0,
         precision=2,
         step=5,
+        update=_on_object_flat_df_dirty,
     )
     flat_stepover_mm: FloatProperty(
         name="Stepover (mm)",
@@ -1283,6 +1449,15 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
     )
 
     # =====================================================================
+    # Per-Linked-Flat Face Group Overrides (Pocket & Flat)
+    # =====================================================================
+    pocket_groups: CollectionProperty(type=CNCToolpathFaceGroupItem)
+    active_pocket_group_index: IntProperty(name="Active Pocket Face Group", default=0)
+
+    flat_groups: CollectionProperty(type=CNCToolpathFaceGroupItem)
+    active_flat_group_index: IntProperty(name="Active Flat Face Group", default=0)
+
+    # =====================================================================
     # Runtime cached metadata for all 6 surface types
     # =====================================================================
     pocket_face_count: IntProperty(default=0)
@@ -1314,5 +1489,6 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
 
 CLASSES = (
     CNCToolpathSceneSettings,
+    CNCToolpathFaceGroupItem,
     CNCToolpathObjectSettings,
 )

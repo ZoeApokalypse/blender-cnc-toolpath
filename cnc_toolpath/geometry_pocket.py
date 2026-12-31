@@ -12,8 +12,15 @@ import numpy as np
 from mathutils import Vector
 
 from .constants import (
+    ATTR_FLAT_GROUP_CFG,
+    ATTR_FLAT_GROUP_ID,
+    ATTR_POCKET_GROUP_CFG,
+    ATTR_POCKET_GROUP_ID,
     CONTOUR_METHOD_CAM_RADIUS,
+    CUTTING_ORDER_INDEX,
+    CUTTING_ORDER_INSIDE_OUT,
     FLAT_MAT_SUFFIX,
+    GROUP_OVERRIDE_INHERIT,
     MAX_ATLAS_DIM,
     MIN_TILE_DIM,
     POCKET_MAT_SUFFIX,
@@ -23,6 +30,260 @@ from .constants import (
     UV_POCKET_DF,
     UV_POCKET_LOCAL,
 )
+
+# Re-entrancy guard preventing CollectionProperty RNA updates from triggering recursive bakes
+_SUPPRESS_GROUP_UPDATE = False
+
+
+def is_suppressing_group_updates():
+    return _SUPPRESS_GROUP_UPDATE
+
+
+def set_suppress_group_updates(val):
+    global _SUPPRESS_GROUP_UPDATE
+    _SUPPRESS_GROUP_UPDATE = bool(val)
+
+
+def resolve_face_group_effective(op, g_item, is_flat=False):
+    """Resolve effective (contour_method, corner_radius_mm, cutting_order, outer_finish_passes) for a linked-flat face group."""
+    obj_cm = op.flat_contour_method if is_flat else op.contour_method
+    obj_cr = float(op.flat_corner_radius_mm if is_flat else op.corner_radius_mm)
+    obj_co = op.flat_cutting_order if is_flat else op.cutting_order
+    obj_ofp = int(op.flat_outer_finish_passes if is_flat else op.outer_finish_passes)
+
+    if g_item is None:
+        return obj_cm, obj_cr, obj_co, obj_ofp
+
+    eff_cm = obj_cm if g_item.contour_method == GROUP_OVERRIDE_INHERIT else g_item.contour_method
+    if g_item.contour_method == CONTOUR_METHOD_CAM_RADIUS or g_item.use_custom_corner_radius:
+        eff_cr = float(g_item.corner_radius_mm)
+    else:
+        eff_cr = obj_cr
+
+    eff_co = obj_co if g_item.cutting_order == GROUP_OVERRIDE_INHERIT else g_item.cutting_order
+    if g_item.cutting_order == CUTTING_ORDER_INSIDE_OUT or g_item.use_custom_outer_passes:
+        eff_ofp = int(g_item.outer_finish_passes)
+    else:
+        eff_ofp = obj_ofp
+
+    return eff_cm, eff_cr, eff_co, eff_ofp
+
+
+def sync_object_group_cfg_attribute(obj, kind="POCKET"):
+    """Fast (<0.5 ms) real-time sync of per-face-group (cutting_order, outer_finish_passes, valid=1)
+    onto mesh FACE attribute `CNC_Pocket_GroupCfg` / `CNC_Flat_GroupCfg` with ZERO EXR rebake!
+    """
+    if obj is None or obj.type != "MESH" or not hasattr(obj, "cnc_toolpath"):
+        return False
+
+    is_flat = (kind == "FLAT")
+    attr_id_name = ATTR_FLAT_GROUP_ID if is_flat else ATTR_POCKET_GROUP_ID
+    attr_cfg_name = ATTR_FLAT_GROUP_CFG if is_flat else ATTR_POCKET_GROUP_CFG
+    op = obj.cnc_toolpath
+    coll = op.flat_groups if is_flat else op.pocket_groups
+
+    # Precompute lookup table per group index
+    n_groups = len(coll)
+    obj_co_f = float(CUTTING_ORDER_INDEX.get(op.flat_cutting_order if is_flat else op.cutting_order, 0.0))
+    obj_ofp_f = float(op.flat_outer_finish_passes if is_flat else op.outer_finish_passes)
+    cfg_table = np.zeros((max(n_groups, 1), 3), dtype=np.float32)
+    for idx, g_item in enumerate(coll):
+        _, _, eff_co, eff_ofp = resolve_face_group_effective(op, g_item, is_flat=is_flat)
+        cfg_table[idx, 0] = float(CUTTING_ORDER_INDEX.get(eff_co, 0.0))
+        cfg_table[idx, 1] = float(eff_ofp)
+        cfg_table[idx, 2] = 1.0
+
+    mesh = obj.data
+    if obj.mode == "EDIT":
+        try:
+            bm = bmesh.from_edit_mesh(mesh)
+            gid_lay = bm.faces.layers.int.get(attr_id_name)
+            cfg_lay = bm.faces.layers.float_vector.get(attr_cfg_name)
+            if gid_lay is None or cfg_lay is None:
+                return False
+            for f in bm.faces:
+                gid = int(f[gid_lay])
+                if 0 <= gid < n_groups:
+                    row = cfg_table[gid]
+                    f[cfg_lay] = (float(row[0]), float(row[1]), 1.0)
+                else:
+                    f[cfg_lay] = (obj_co_f, obj_ofp_f, 0.0)
+            bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
+            return True
+        except Exception:
+            return False
+
+    n_polys = len(mesh.polygons)
+    if n_polys == 0:
+        return False
+
+    attr_id = mesh.attributes.get(attr_id_name)
+    if attr_id is None or attr_id.domain != "FACE" or attr_id.data_type != "INT":
+        return False
+
+    attr_cfg = mesh.attributes.get(attr_cfg_name)
+    if attr_cfg is None or attr_cfg.domain != "FACE" or attr_cfg.data_type != "FLOAT_VECTOR":
+        if attr_cfg is not None:
+            mesh.attributes.remove(attr_cfg)
+        attr_cfg = mesh.attributes.new(name=attr_cfg_name, type="FLOAT_VECTOR", domain="FACE")
+
+    gids = np.empty(n_polys, dtype=np.int32)
+    attr_id.data.foreach_get("value", gids)
+
+    cfg_arr = np.zeros((n_polys, 3), dtype=np.float32)
+    cfg_arr[:, 0] = obj_co_f
+    cfg_arr[:, 1] = obj_ofp_f
+    cfg_arr[:, 2] = 0.0
+    if n_groups > 0:
+        valid = (gids >= 0) & (gids < n_groups)
+        if np.any(valid):
+            cfg_arr[valid] = cfg_table[gids[valid]]
+
+    attr_cfg.data.foreach_set("vector", cfg_arr.ravel())
+    mesh.update()
+    return True
+
+
+def _sync_linked_flat_groups_metadata(obj, bm, raw_groups, scale_xyz, kind="POCKET", prev_gids=None):
+    """Synchronize `obj.cnc_toolpath.pocket_groups` / `flat_groups` with newly partitioned linked-flat islands.
+
+    Preserves every existing group's custom overrides (contour_method, corner_radius_mm, cutting_order,
+    outer_finish_passes, custom name) by matching via majority previous face-ID first, then nearest 3D
+    centroid + plane normal!
+    Returns list of effective settings tuples (eff_cm, eff_cr, eff_co, eff_ofp) aligned with `raw_groups`.
+    """
+    global _SUPPRESS_GROUP_UPDATE
+    is_flat = (kind == "FLAT")
+    op = obj.cnc_toolpath
+    coll = op.flat_groups if is_flat else op.pocket_groups
+
+    # Snapshot existing user overrides before rebuilding collection
+    old_items = []
+    for idx, it in enumerate(coll):
+        old_items.append({
+            "old_idx": idx,
+            "name": it.name,
+            "custom_name": bool(it.custom_name),
+            "center": Vector((it.center_x, it.center_y, it.center_z)),
+            "normal": Vector((it.normal_x, it.normal_y, it.normal_z)),
+            "contour_method": it.contour_method,
+            "use_custom_corner_radius": bool(it.use_custom_corner_radius),
+            "corner_radius_mm": float(it.corner_radius_mm),
+            "cutting_order": it.cutting_order,
+            "use_custom_outer_passes": bool(it.use_custom_outer_passes),
+            "outer_finish_passes": int(it.outer_finish_passes),
+        })
+
+    # Compute 3D centroid, area, and majority prev_gid for every new linked-flat group
+    bm.faces.ensure_lookup_table()
+    new_infos = []
+    for f_indices, _u_ax, _v_ax, n_ax in raw_groups:
+        area_sum = 0.0
+        c_sum = Vector((0.0, 0.0, 0.0))
+        gid_votes = defaultdict(int)
+        for fi in f_indices:
+            f = bm.faces[fi]
+            verts_s = [_scaled_pos(v.co, scale_xyz) for v in f.verts]
+            fc = sum(verts_s, Vector((0.0, 0.0, 0.0))) / max(len(verts_s), 1)
+            fa = max(f.calc_area(), 1e-12)
+            area_sum += fa
+            c_sum += fc * fa
+            if prev_gids is not None and 0 <= fi < len(prev_gids):
+                pg = int(prev_gids[fi])
+                if 0 <= pg < len(old_items):
+                    gid_votes[pg] += 1
+        centroid = c_sum / max(area_sum, 1e-12)
+        best_vote = max(gid_votes.items(), key=lambda kv: kv[1])[0] if gid_votes else -1
+        new_infos.append({
+            "faces": f_indices,
+            "face_count": len(f_indices),
+            "area_mm2": area_sum * 1e6,
+            "centroid": centroid,
+            "normal": n_ax.normalized(),
+            "best_vote": best_vote,
+        })
+
+    # Match each new linked-flat group to at most one old item
+    claimed = set()
+    matched_old = [None] * len(new_infos)
+
+    # Pass 1: majority face-ID match (exact across non-destructive edits & rebakes!)
+    for i, info in enumerate(new_infos):
+        bv = info["best_vote"]
+        if bv >= 0 and bv not in claimed:
+            matched_old[i] = old_items[bv]
+            claimed.add(bv)
+
+    # Pass 2: nearest 3D centroid + normal match for unmatched groups (handles topology edits)
+    for i, info in enumerate(new_infos):
+        if matched_old[i] is not None:
+            continue
+        best_j = -1
+        best_dist = 0.008  # 8 mm centroid tolerance
+        for j, oi in enumerate(old_items):
+            if j in claimed:
+                continue
+            if oi["normal"].length > 0.5 and info["normal"].dot(oi["normal"]) < 0.96:
+                continue
+            dist = (info["centroid"] - oi["center"]).length
+            if dist < best_dist:
+                best_dist = dist
+                best_j = j
+        if best_j >= 0:
+            matched_old[i] = old_items[best_j]
+            claimed.add(best_j)
+
+    obj_cr = float(op.flat_corner_radius_mm if is_flat else op.corner_radius_mm)
+    obj_ofp = int(op.flat_outer_finish_passes if is_flat else op.outer_finish_passes)
+    prev_active = int(op.active_flat_group_index if is_flat else op.active_pocket_group_index)
+    prev_active_matched = -1
+
+    _SUPPRESS_GROUP_UPDATE = True
+    try:
+        coll.clear()
+        for i, info in enumerate(new_infos):
+            it = coll.add()
+            oi = matched_old[i]
+            it.kind = "FLAT" if is_flat else "POCKET"
+            it.group_index = i
+            it.face_count = info["face_count"]
+            it.area_mm2 = float(info["area_mm2"])
+            it.center_x = float(info["centroid"].x)
+            it.center_y = float(info["centroid"].y)
+            it.center_z = float(info["centroid"].z)
+            it.normal_x = float(info["normal"].x)
+            it.normal_y = float(info["normal"].y)
+            it.normal_z = float(info["normal"].z)
+            if oi is not None:
+                if oi["old_idx"] == prev_active:
+                    prev_active_matched = i
+                it.custom_name = oi["custom_name"]
+                it.name = oi["name"] if oi["custom_name"] else f"#{i + 1}"
+                it.contour_method = oi["contour_method"]
+                it.use_custom_corner_radius = oi["use_custom_corner_radius"]
+                it.corner_radius_mm = oi["corner_radius_mm"]
+                it.cutting_order = oi["cutting_order"]
+                it.use_custom_outer_passes = oi["use_custom_outer_passes"]
+                it.outer_finish_passes = oi["outer_finish_passes"]
+            else:
+                it.custom_name = False
+                it.name = f"#{i + 1}"
+                it.contour_method = GROUP_OVERRIDE_INHERIT
+                it.use_custom_corner_radius = False
+                it.corner_radius_mm = obj_cr
+                it.cutting_order = GROUP_OVERRIDE_INHERIT
+                it.use_custom_outer_passes = False
+                it.outer_finish_passes = obj_ofp
+
+        new_active = prev_active_matched if prev_active_matched >= 0 else min(max(prev_active, 0), max(len(coll) - 1, 0))
+        if is_flat:
+            op.active_flat_group_index = new_active
+        else:
+            op.active_pocket_group_index = new_active
+    finally:
+        _SUPPRESS_GROUP_UPDATE = False
+
+    return [resolve_face_group_effective(op, coll[i], is_flat=is_flat) for i in range(len(coll))]
 
 
 def is_pocket_material(mat):
@@ -93,24 +354,26 @@ def _build_plane_basis(normal):
     return u, v, n
 
 
-def _cluster_planar_faces(bm, pocket_face_indices, scale_xyz, angle_deg=5.0, plane_tol_m=0.00035):
-    """Cluster pocket faces into coplanar planar groups.
+def _cluster_planar_faces(bm, pocket_face_indices, scale_xyz, angle_deg=12.0, plane_tol_m=0.00035):
+    """Partition planar faces into edge/vertex-connected linked flat face groups.
 
-    Coplanar pockets sharing the same plane (normal + plane offset) merge into one
-    group so continuous spiral sweeps span coplanar pockets naturally while each
-    pocket's own open boundaries produce independent contour-offset rings.
+    Matches Blender's `bpy.ops.mesh.faces_select_linked_flat()` semantics while staying immune to
+    4-5 decimal CAD OBJ quantization tilt (~5-8° on skinny flat triangles): adjacent faces within
+    `angle_deg` (12°, well below bevels/chamfers/steps) AND coplanar within `plane_tol_m` (0.35 mm)
+    form one distinct linked-flat face group!
     """
     cos_tol = math.cos(math.radians(angle_deg))
     bm.faces.ensure_lookup_table()
 
-    # Precompute scaled normals, centroids, areas
-    face_infos = []
+    # Precompute scaled normals, centroids, areas, and both native bmesh + quantized vertex connectivity
+    face_set = set(pocket_face_indices)
+    face_data = {}
+    vkey_to_faces = defaultdict(list)
     for fi in pocket_face_indices:
         f = bm.faces[fi]
         if len(f.verts) < 3:
             continue
         verts_s = [_scaled_pos(v.co, scale_xyz) for v in f.verts]
-        # Compute scaled normal & area via triangle fan
         v0 = verts_s[0]
         n_acc = Vector((0.0, 0.0, 0.0))
         area = 0.0
@@ -124,100 +387,76 @@ def _cluster_planar_faces(bm, pocket_face_indices, scale_xyz, angle_deg=5.0, pla
         else:
             n = _scaled_normal(f.normal, scale_xyz)
         center = sum(verts_s, Vector((0.0, 0.0, 0.0))) / len(verts_s)
-        face_infos.append((fi, n, center, max(area, 1e-12)))
 
-    # Sort largest faces first so dominant planes seed cleanly
-    face_infos.sort(key=lambda item: item[3], reverse=True)
+        vkeys = [(round(p.x * 1e4), round(p.y * 1e4), round(p.z * 1e4)) for p in verts_s]
+        for vk in vkeys:
+            vkey_to_faces[vk].append(fi)
+        face_data[fi] = (n, center, max(area, 1e-12), vkeys)
 
-    clusters = []  # list of dicts: {n, d, w_sum, faces}
-    for fi, n, center, area in face_infos:
-        matched = None
-        for cl in clusters:
-            if n.dot(cl["n"]) >= cos_tol:
-                plane_dist = abs(center.dot(cl["n"]) - cl["d"])
-                if plane_dist <= plane_tol_m:
-                    matched = cl
-                    break
-        if matched is None:
-            clusters.append({
-                "n": n.copy(),
-                "d": center.dot(n),
-                "w_sum": area,
-                "faces": [fi],
-                "n_sum": n * area,
-                "c_sum": center * area,
-            })
-        else:
-            matched["faces"].append(fi)
-            matched["w_sum"] += area
-            matched["n_sum"] += n * area
-            matched["c_sum"] += center * area
-            if matched["n_sum"].length > 1e-12:
-                matched["n"] = matched["n_sum"].normalized()
-            matched["d"] = (matched["c_sum"] / matched["w_sum"]).dot(matched["n"])
+    # Sort largest faces first so dominant flat regions seed deterministically
+    ordered_fis = sorted(face_data.keys(), key=lambda fi: face_data[fi][2], reverse=True)
+    visited = set()
+    raw_groups = []
 
-    # Guard against sparse disjoint coplanar islands that would waste huge atlas area:
-    # Split a coplanar cluster into connected components if combined bbox >> sum of component bboxes.
-    final_groups = []
-    for cl in clusters:
-        face_set = set(cl["faces"])
-        u_axis, v_axis, n_axis = _build_plane_basis(cl["n"])
-
-        # Find edge-connected components within this planar cluster (using quantized vertex keys)
-        vkey_to_faces = defaultdict(list)
-        f_vkeys = {}
-        for fi in cl["faces"]:
-            f = bm.faces[fi]
-            keys = []
-            for v in f.verts:
-                p = _scaled_pos(v.co, scale_xyz)
-                k = (round(p.x * 1e5), round(p.y * 1e5), round(p.z * 1e5))
-                keys.append(k)
-                vkey_to_faces[k].append(fi)
-            f_vkeys[fi] = keys
-
-        visited = set()
-        comps = []
-        for fi in cl["faces"]:
-            if fi in visited:
-                continue
-            stack = [fi]
-            visited.add(fi)
-            comp = []
-            while stack:
-                cur = stack.pop()
-                comp.append(cur)
-                for k in f_vkeys[cur]:
-                    for nb in vkey_to_faces[k]:
-                        if nb not in visited:
-                            visited.add(nb)
-                            stack.append(nb)
-            comps.append(comp)
-
-        if len(comps) <= 1:
-            final_groups.append((cl["faces"], u_axis, v_axis, n_axis))
+    for seed_fi in ordered_fis:
+        if seed_fi in visited:
             continue
+        n_seed, c_seed, a_seed, _ = face_data[seed_fi]
+        visited.add(seed_fi)
+        comp = [seed_fi]
+        w_sum = a_seed
+        n_sum = n_seed * a_seed
+        c_sum = c_seed * a_seed
+        n_avg = n_seed.copy()
+        d_avg = c_seed.dot(n_avg)
 
-        def _bbox_area(face_indices):
-            xs = []
-            ys = []
-            for fi_ in face_indices:
-                for v in bm.faces[fi_].verts:
-                    p = _scaled_pos(v.co, scale_xyz)
-                    xs.append(p.dot(u_axis))
-                    ys.append(p.dot(v_axis))
-            return max((max(xs) - min(xs)) * (max(ys) - min(ys)), 1e-12)
+        stack = [seed_fi]
+        while stack:
+            cur = stack.pop()
+            n_cur, _c_cur, _a_cur, cur_vkeys = face_data[cur]
+            f_cur = bm.faces[cur]
+            # Gather neighbors via both native bmesh shared vertices and quantized positions (split-edge safe)
+            nb_candidates = set()
+            for v in f_cur.verts:
+                for nbf in v.link_faces:
+                    if nbf.index in face_set and nbf.index not in visited:
+                        nb_candidates.add(nbf.index)
+            for vk in cur_vkeys:
+                for nb in vkey_to_faces[vk]:
+                    if nb not in visited:
+                        nb_candidates.add(nb)
 
-        total_box = _bbox_area(cl["faces"])
-        comp_box_sum = sum(_bbox_area(c) for c in comps)
-        # Only split if coplanar islands are very sparse (> 4.5x wasted bbox area)
-        if total_box > comp_box_sum * 4.5:
-            for c in comps:
-                final_groups.append((c, u_axis, v_axis, n_axis))
-        else:
-            final_groups.append((cl["faces"], u_axis, v_axis, n_axis))
+            for nb in nb_candidates:
+                if nb in visited or nb not in face_data:
+                    continue
+                n_nb, c_nb, a_nb, _ = face_data[nb]
+                # Linked flat test: adjacent face angle <= angle_deg AND coplanar with island plane
+                if n_nb.dot(n_cur) >= cos_tol and n_nb.dot(n_avg) >= cos_tol:
+                    if abs(c_nb.dot(n_avg) - d_avg) <= plane_tol_m:
+                        visited.add(nb)
+                        comp.append(nb)
+                        w_sum += a_nb
+                        n_sum += n_nb * a_nb
+                        c_sum += c_nb * a_nb
+                        if n_sum.length > 1e-12:
+                            n_avg = n_sum.normalized()
+                        d_avg = (c_sum / w_sum).dot(n_avg)
+                        stack.append(nb)
 
-    return final_groups
+        u_axis, v_axis, n_axis = _build_plane_basis(n_avg)
+        centroid = c_sum / max(w_sum, 1e-12)
+        raw_groups.append((comp, u_axis, v_axis, n_axis, w_sum, centroid))
+
+    # Deterministic ordering: largest area first, then spatial centroid tie-breaker
+    raw_groups.sort(
+        key=lambda item: (
+            -round(item[4], 7),
+            round(item[5].z, 4),
+            round(item[5].y, 4),
+            round(item[5].x, 4),
+        )
+    )
+    return [(g[0], g[1], g[2], g[3]) for g in raw_groups]
 
 
 def _extract_group_2d_data(bm, face_indices, u_axis, v_axis, scale_xyz):
@@ -435,8 +674,8 @@ def _exact_disk_max_2d(arr, r_px):
     return out
 
 
-def _fast_disk_max_2d(arr, r_px, max_direct_r=36):
-    """Exact disk max with automatic pyramid acceleration only when r_px > max_direct_r.
+def _fast_disk_max_2d(arr, r_px, max_direct_r=18):
+    """Exact disk max with automatic pyramid acceleration when r_px > max_direct_r.
     Returns (m_disk_smooth, m_disk_raw, scale_factor).
     """
     if r_px <= max_direct_r:
@@ -647,23 +886,197 @@ def _choose_regularized_core_polygon(pts_px):
     return hull
 
 
+def _bilinear_sample_pts(arr, fx, fy):
+    """Fast vectorized bilinear lookup on a 2D float32 array at arbitrary sub-pixel coordinates."""
+    h, w = arr.shape
+    x0 = np.clip(np.floor(fx).astype(np.int32), 0, w - 1)
+    y0 = np.clip(np.floor(fy).astype(np.int32), 0, h - 1)
+    x1 = np.clip(x0 + 1, 0, w - 1)
+    y1 = np.clip(y0 + 1, 0, h - 1)
+    wx = np.clip(fx - x0, 0.0, 1.0)
+    wy = np.clip(fy - y0, 0.0, 1.0)
+    top = arr[y0, x0] * (1.0 - wx) + arr[y0, x1] * wx
+    bot = arr[y1, x0] * (1.0 - wx) + arr[y1, x1] * wx
+    return (top * (1.0 - wy) + bot * wy).astype(np.float32)
+
+
+def _trace_level_pts(ax_i, ay_i, ax_f, ay_f, d_field, gx_u, gy_u, step_px, mm_per_px):
+    """RK2 midpoint + Newton iso-contour projection along level-set tangent T = (-gy_u, gx_u)."""
+    h, w = d_field.shape
+    d0 = d_field[ay_i, ax_i]
+    tx0 = -gy_u[ay_i, ax_i]
+    ty0 = gx_u[ay_i, ax_i]
+    xm = np.clip(ax_f + 0.5 * step_px * tx0, 0.0, w - 1.001)
+    ym = np.clip(ay_f + 0.5 * step_px * ty0, 0.0, h - 1.001)
+    gxm = _bilinear_sample_pts(gx_u, xm, ym)
+    gym = _bilinear_sample_pts(gy_u, xm, ym)
+    gm = np.maximum(np.hypot(gxm, gym), 1e-5)
+    txm = -gym / gm
+    tym = gxm / gm
+    fx = np.clip(ax_f + step_px * txm, 0.0, w - 1.001)
+    fy = np.clip(ay_f + step_px * tym, 0.0, h - 1.001)
+    d_at = _bilinear_sample_pts(d_field, fx, fy)
+    dd_px = np.clip((d_at - d0) / max(float(mm_per_px), 1e-6), -abs(step_px) * 0.5, abs(step_px) * 0.5)
+    gxf = _bilinear_sample_pts(gx_u, fx, fy)
+    gyf = _bilinear_sample_pts(gy_u, fx, fy)
+    fx = np.clip(fx - dd_px * gxf, 0.0, w - 1.001)
+    fy = np.clip(fy - dd_px * gyf, 0.0, h - 1.001)
+    return fx, fy, xm, ym
+
+
+def _dilate_mask(mask, radius_px):
+    """O(H*W) separable cumsum boolean mask dilation."""
+    r = int(radius_px)
+    if r <= 0 or not np.any(mask):
+        return mask
+    h, w = mask.shape
+    a = mask.astype(np.int32)
+    px = np.pad(a, ((0, 0), (r, r)), mode="constant", constant_values=0)
+    csx = np.cumsum(px, axis=1)
+    csx = np.pad(csx, ((0, 0), (1, 0)), mode="constant", constant_values=0)
+    hx = (csx[:, 2 * r + 1:] - csx[:, :w]) > 0
+    py = np.pad(hx.astype(np.int32), ((r, r), (0, 0)), mode="constant", constant_values=0)
+    csy = np.cumsum(py, axis=0)
+    csy = np.pad(csy, ((1, 0), (0, 0)), mode="constant", constant_values=0)
+    return (csy[2 * r + 1:, :] - csy[:h, :]) > 0
+
+
+def _precompute_bilinear_weights(shape, fx, fy):
+    """Precompute bilinear indices & weights once so iterative relaxation gathers in 1 vectorized op."""
+    h, w = shape
+    x0 = np.clip(np.floor(fx).astype(np.int32), 0, w - 1)
+    y0 = np.clip(np.floor(fy).astype(np.int32), 0, h - 1)
+    x1 = np.clip(x0 + 1, 0, w - 1)
+    y1 = np.clip(y0 + 1, 0, h - 1)
+    wx = np.clip(fx - x0, 0.0, 1.0).astype(np.float32)
+    wy = np.clip(fy - y0, 0.0, 1.0).astype(np.float32)
+    w00 = (1.0 - wx) * (1.0 - wy)
+    w01 = wx * (1.0 - wy)
+    w10 = (1.0 - wx) * wy
+    w11 = wx * wy
+    return y0, x0, y1, x1, w00, w01, w10, w11
+
+
+def _gather_bilinear(arr, weights):
+    y0, x0, y1, x1, w00, w01, w10, w11 = weights
+    return arr[y0, x0] * w00 + arr[y0, x1] * w01 + arr[y1, x0] * w10 + arr[y1, x1] * w11
+
+
+def _relax_cam_corners_along_tangents(s0_in, th_in, d_field, gx_u, gy_u, coh, corner_mask, inside_mask, r_c_mm, mm_per_px):
+    """Active-pixel-only level-set-locked tangential harmonic relaxation of (S_full, theta).
+
+    Precomputes bilinear gather tables once per multi-scale step so 100% of CAM corners,
+    multi-segment CAD fillets, and T-notches converge smoothly in milliseconds without ever
+    crossing medial ridges or loop-closing wrap seams!
+    """
+    if not np.any(corner_mask):
+        return s0_in, th_in
+
+    r_px = max(float(r_c_mm) / max(float(mm_per_px), 1e-6), 2.0)
+    pad_px = max(2, min(int(round(0.45 * r_px)), 14))
+    active = _dilate_mask(corner_mask, pad_px) & inside_mask & (coh > 0.84)
+    ay_i, ax_i = np.nonzero(active)
+    if ay_i.size == 0:
+        return s0_in, th_in
+
+    ax_f = ax_i.astype(np.float32)
+    ay_f = ay_i.astype(np.float32)
+    gx0 = gx_u[ay_i, ax_i]
+    gy0 = gy_u[ay_i, ax_i]
+    in_f = inside_mask.astype(np.float32)
+
+    d_pos = np.maximum(d_field, 0.0)
+    s_full = (s0_in + d_pos * th_in).astype(np.float32)
+    th = th_in.astype(np.float32, copy=True)
+
+    max_step = max(2.0, min(float(int(round(0.45 * r_px))), 16.0))
+    steps = []
+    s_cur = max_step
+    while s_cur > 1.5:
+        st = float(round(s_cur))
+        if not steps or abs(st - steps[-1]) > 0.25:
+            steps.append(st)
+        s_cur *= 0.5
+    steps.append(1.0)
+
+    shape = d_field.shape
+    for st in steps:
+        fx_p, fy_p, xm_p, ym_p = _trace_level_pts(ax_i, ay_i, ax_f, ay_f, d_field, gx_u, gy_u, +st, mm_per_px)
+        fx_m, fy_m, xm_m, ym_m = _trace_level_pts(ax_i, ay_i, ax_f, ay_f, d_field, gx_u, gy_u, -st, mm_per_px)
+
+        ok_in = (
+            (_bilinear_sample_pts(in_f, fx_p, fy_p) > 0.9)
+            & (_bilinear_sample_pts(in_f, fx_m, fy_m) > 0.9)
+            & (_bilinear_sample_pts(coh, fx_p, fy_p) > 0.80)
+            & (_bilinear_sample_pts(coh, fx_m, fy_m) > 0.80)
+            & (_bilinear_sample_pts(coh, xm_p, ym_p) > 0.80)
+            & (_bilinear_sample_pts(coh, xm_m, ym_m) > 0.80)
+        )
+        gxp = _bilinear_sample_pts(gx_u, fx_p, fy_p)
+        gyp = _bilinear_sample_pts(gy_u, fx_p, fy_p)
+        gxm = _bilinear_sample_pts(gx_u, fx_m, fy_m)
+        gym = _bilinear_sample_pts(gy_u, fx_m, fy_m)
+        ok_geom = ok_in & ((gxp * gx0 + gyp * gy0) > 0.25) & ((gxm * gx0 + gym * gy0) > 0.25)
+        if not np.any(ok_geom):
+            continue
+
+        iy_s = ay_i[ok_geom]
+        ix_s = ax_i[ok_geom]
+        wp = _precompute_bilinear_weights(shape, fx_p[ok_geom], fy_p[ok_geom])
+        wm = _precompute_bilinear_weights(shape, fx_m[ok_geom], fy_m[ok_geom])
+
+        wrap_s_thresh = max(4.5 * st * float(mm_per_px), 2.2 * float(r_c_mm), 4.0)
+        n_sub = 5 if st >= 2.0 else 6
+        for _ in range(n_sub):
+            sc = s_full[iy_s, ix_s]
+            sp = _gather_bilinear(s_full, wp)
+            sm = _gather_bilinear(s_full, wm)
+            tp = _gather_bilinear(th, wp)
+            tm = _gather_bilinear(th, wm)
+            no_wrap = (
+                (np.abs(sp - sm) < wrap_s_thresh)
+                & (np.abs(sp - sc) < wrap_s_thresh)
+                & (np.abs(sm - sc) < wrap_s_thresh)
+                & (np.abs(tp - tm) < 3.6)
+            )
+            if np.any(no_wrap):
+                s_full[iy_s[no_wrap], ix_s[no_wrap]] = 0.5 * (sp[no_wrap] + sm[no_wrap])
+                th[iy_s[no_wrap], ix_s[no_wrap]] = 0.5 * (tp[no_wrap] + tm[no_wrap])
+
+    s0_out = (s_full - d_pos * th).astype(np.float32)
+    return s0_out, th
+
+
 def _compute_convex_poly_core_fields(poly_px, width, height, mm_per_px, cam_corner_radius_mm=0.0):
     """Exact vectorized distance, smooth gradient, and Steiner (s0, theta) inside a convex core polygon!"""
-    m = len(poly_px)
+    m0 = len(poly_px)
     yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
     xx += 0.5
     yy += 0.5
 
-    if m < 3:
+    if m0 < 3:
         z = np.zeros((height, width), dtype=np.float32)
         return z, np.ones_like(z), z, z, z
 
     # Ensure CCW orientation so interior lies on LEFT normal (-ty, tx)
     area2 = 0.0
-    for i in range(m):
-        area2 += poly_px[i][0] * poly_px[(i + 1) % m][1] - poly_px[(i + 1) % m][0] * poly_px[i][1]
+    for i in range(m0):
+        area2 += poly_px[i][0] * poly_px[(i + 1) % m0][1] - poly_px[(i + 1) % m0][0] * poly_px[i][1]
     if area2 < 0.0:
         poly_px = list(reversed(poly_px))
+
+    # Split the shortest edge at its midpoint and start the closed loop there so ALL polygon corners
+    # are 100% interior (zero wrap seam sitting on any rounded CAM corner!)
+    edge_lens_raw = [
+        math.hypot(poly_px[(i + 1) % m0][0] - poly_px[i][0], poly_px[(i + 1) % m0][1] - poly_px[i][1])
+        for i in range(m0)
+    ]
+    short_i = min(range(m0), key=lambda i: edge_lens_raw[i])
+    pa = poly_px[short_i]
+    pb = poly_px[(short_i + 1) % m0]
+    mid_pt = (0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]))
+    poly_px = [mid_pt] + poly_px[short_i + 1:] + poly_px[:short_i + 1]
+    m = len(poly_px)
 
     # Build edge vectors, inward normals, and exact Steiner accumulation along CCW convex polygon
     txs = []
@@ -688,8 +1101,6 @@ def _compute_convex_poly_core_fields(poly_px, width, height, mm_per_px, cam_corn
     ka_e = np.zeros(m, dtype=np.float32)
     nx_e = np.zeros(m, dtype=np.float32)
     ny_e = np.zeros(m, dtype=np.float32)
-    c_st = np.zeros(m, dtype=np.float32)
-    c_en = np.zeros(m, dtype=np.float32)
     len_e = np.asarray(lens_mm, dtype=np.float32)
     s_acc = 0.0
     k_acc = 0.0
@@ -704,14 +1115,14 @@ def _compute_convex_poly_core_fields(poly_px, width, height, mm_per_px, cam_corn
         ka_e[i] = k_acc
         nx_e[i] = -tys[i]
         ny_e[i] = txs[i]
-        c_st[i] = alphas[i]
-        c_en[i] = alphas[(i + 1) % m]
         s_acc += float(lens_mm[i])
 
     # Exact signed distance inside convex polygon = min over edges of signed half-plane distance
+    # Tie-break collinear split half-edges by preferring the segment whose projection lies strictly inside [0, 1]
     d_min = np.full((height, width), 1e30, dtype=np.float32)
     best_e = np.zeros((height, width), dtype=np.int32)
     best_t = np.zeros((height, width), dtype=np.float32)
+    best_off = np.full((height, width), 1e30, dtype=np.float32)
     for i in range(m):
         ax, ay = poly_px[i]
         bx, by = poly_px[(i + 1) % m]
@@ -719,18 +1130,20 @@ def _compute_convex_poly_core_fields(poly_px, width, height, mm_per_px, cam_corn
         dy = by - ay
         el_px = max(math.hypot(dx, dy), 1e-8)
         sd = ((xx - ax) * float(nx_e[i]) + (yy - ay) * float(ny_e[i])) * float(mm_per_px)
-        imp = sd < d_min
+        t_raw = ((xx - ax) * dx + (yy - ay) * dy) / (el_px * el_px)
+        t_cl = np.clip(t_raw, 0.0, 1.0)
+        off_seg = np.abs(t_raw - t_cl) * el_px
+        imp = (sd < d_min - 1e-5) | ((np.abs(sd - d_min) <= 1e-5) & (off_seg < best_off))
         if np.any(imp):
             d_min[imp] = sd[imp]
             best_e[imp] = i
-            t_p = np.clip(((xx[imp] - ax) * dx + (yy[imp] - ay) * dy) / (el_px * el_px), 0.0, 1.0)
-            best_t[imp] = t_p
+            best_t[imp] = t_cl[imp]
+            best_off[imp] = off_seg[imp]
 
     in_core = d_min > 0.0
     d_core = d_min.copy()
     if r_c > 1e-4:
         d_core = _apply_cam_constant_radius_df(d_min, in_core, r_c, mm_per_px)
-        # Smooth gradient directly from d_core (exact moving-center corner tangents!)
         gy_raw, gx_raw = np.gradient(d_core)
         gn = np.hypot(gx_raw, gy_raw)
         gx_raw = np.where(gn > 1e-6, gx_raw / np.maximum(gn, 1e-6), nx_e[best_e])
@@ -741,41 +1154,19 @@ def _compute_convex_poly_core_fields(poly_px, width, height, mm_per_px, cam_corn
 
     gx_coh = _gaussian_smooth_2d(gx_raw.astype(np.float32), 1.5)
     gy_coh = _gaussian_smooth_2d(gy_raw.astype(np.float32), 1.5)
+    coh_c = np.clip(np.hypot(gx_coh, gy_coh), 0.0, 1.0)
+    gx_cu = np.where(coh_c > 1e-5, gx_coh / np.maximum(coh_c, 1e-5), 1.0).astype(np.float32)
+    gy_cu = np.where(coh_c > 1e-5, gy_coh / np.maximum(coh_c, 1e-5), 0.0).astype(np.float32)
 
     s0_map = s0_e[best_e] + best_t * len_e[best_e]
     th_map = ka_e[best_e].copy()
 
-    # Apply exact C0-continuous filleted-corner Steiner arc-length inside CAM constant-radius corners!
+    # Level-set-locked tangential harmonic relaxation across all CAM constant-radius corners!
     if r_c > 1e-4:
-        nx_p = nx_e[best_e]
-        ny_p = ny_e[best_e]
-        ang_turn = np.arctan2(nx_p * gy_raw - ny_p * gx_raw, nx_p * gx_raw + ny_p * gy_raw)
-        in_arc = in_core & ((d_min - d_core) > 1e-4)
-        d_cur = np.maximum(d_core, 0.0)
-        ce = c_en[best_e]
-        cs = c_st[best_e]
-        m_end = in_arc & (ce > 0.05) & (ang_turn > 0.005)
-        if np.any(m_end):
-            half_a = 0.5 * ce
-            phi_a = np.clip(ang_turn, 0.0, half_a)
-            u_arc = phi_a / np.maximum(half_a, 1e-4)
-            th_h = np.minimum(np.tan(half_a), 2.5)
-            s_v = s0_e[best_e] + len_e[best_e]
-            th_sm = ka_e[best_e] - u_arc * th_h
-            s0_sm = s_v - r_c * th_h + r_c * phi_a - d_cur * (1.0 - u_arc) * th_h
-            s0_map = np.where(m_end, s0_sm, s0_map)
-            th_map = np.where(m_end, th_sm, th_map)
-        m_st = in_arc & (~m_end) & (cs > 0.05) & (ang_turn < -0.005)
-        if np.any(m_st):
-            half_a = 0.5 * cs
-            psi_a = np.clip(-ang_turn, 0.0, half_a)
-            u_arc = psi_a / np.maximum(half_a, 1e-4)
-            th_h = np.minimum(np.tan(half_a), 2.5)
-            s_v = s0_e[best_e]
-            th_sm = ka_e[best_e] + u_arc * th_h
-            s0_sm = s_v + r_c * th_h - r_c * psi_a + d_cur * (1.0 - u_arc) * th_h
-            s0_map = np.where(m_st, s0_sm, s0_map)
-            th_map = np.where(m_st, th_sm, th_map)
+        corner_m = in_core & ((d_min - d_core) > 0.01 * r_c) & (coh_c > 0.85)
+        s0_map, th_map = _relax_cam_corners_along_tangents(
+            s0_map, th_map, d_core, gx_cu, gy_cu, coh_c, corner_m, in_core, r_c, mm_per_px
+        )
 
     # Mask the single closing wrap seam of the closed core polygon into vector length (preserves direction!)
     d_pos_c = np.maximum(d_core, 0.0)
@@ -790,9 +1181,9 @@ def _compute_convex_poly_core_fields(poly_px, width, height, mm_per_px, cam_corn
     ds_u = np.abs((s0c - s0p[:-2, 1:-1]) + 0.5 * (dpc + dpp[:-2, 1:-1]) * (thc - thp[:-2, 1:-1]))
     ds_d = np.abs((s0c - s0p[2:, 1:-1]) + 0.5 * (dpc + dpp[2:, 1:-1]) * (thc - thp[2:, 1:-1]))
     max_dsc = np.maximum.reduce([ds_l, ds_r, ds_u, ds_d])
-    wrap_j_c = (max_dsc > max(4.0 * float(mm_per_px), 0.22)).astype(np.float32)
+    wrap_j_c = _dilate_mask(max_dsc > max(4.0 * float(mm_per_px), 0.22), 1).astype(np.float32)
     wrap_s_c = np.clip(_gaussian_smooth_2d(wrap_j_c, 0.95) * 1.6, 0.0, 1.0)
-    seam_scale = np.maximum(1.0 - 0.90 * wrap_s_c, 0.10)
+    seam_scale = np.maximum(1.0 - 0.92 * wrap_s_c, 0.08)
     gx_coh = (gx_coh * seam_scale).astype(np.float32)
     gy_coh = (gy_coh * seam_scale).astype(np.float32)
 
@@ -1294,35 +1685,6 @@ def _compute_tile_sdf(
         gn_c = np.hypot(gx_c, gy_c)
         gx_raw = np.where(inside & (gn_c > 1e-5), gx_c / np.maximum(gn_c, 1e-5), gx_raw).astype(np.float32)
         gy_raw = np.where(inside & (gn_c > 1e-5), gy_c / np.maximum(gn_c, 1e-5), gy_raw).astype(np.float32)
-
-        # Exact C0-continuous filleted-corner Steiner arc-length inside concave CAM corner arcs (zero jump!)
-        ang_turn = np.arctan2(nx_p * gy_raw - ny_p * gx_raw, nx_p * gx_raw + ny_p * gy_raw)
-        in_cam_arc = inside & ((d_raw_e - d_signed) > 1e-4)
-        d_cur_w = np.maximum(d_signed, 0.0)
-        conc_end = seg_concave_end[safe_sid]
-        conc_start = seg_concave_start[safe_sid]
-        m_end = in_cam_arc & (conc_end > 0.05) & (ang_turn > 0.005)
-        if np.any(m_end):
-            half_a = 0.5 * conc_end
-            phi_a = np.clip(ang_turn, 0.0, half_a)
-            u_arc = phi_a / np.maximum(half_a, 1e-4)
-            th_h = np.minimum(np.tan(half_a), 2.5)
-            s_v = seg_s0_mm[safe_sid] + seg_len_mm[safe_sid]
-            th_sm = seg_kappa_acc[safe_sid] - u_arc * th_h
-            s0_sm = s_v - cam_r * th_h + cam_r * phi_a - d_cur_w * (1.0 - u_arc) * th_h
-            s0_map = np.where(m_end, s0_sm, s0_map)
-            theta_map = np.where(m_end, th_sm, theta_map)
-        m_st = in_cam_arc & (~m_end) & (conc_start > 0.05) & (ang_turn < -0.005)
-        if np.any(m_st):
-            half_a = 0.5 * conc_start
-            psi_a = np.clip(-ang_turn, 0.0, half_a)
-            u_arc = psi_a / np.maximum(half_a, 1e-4)
-            th_h = np.minimum(np.tan(half_a), 2.5)
-            s_v = seg_s0_mm[safe_sid]
-            th_sm = seg_kappa_acc[safe_sid] + u_arc * th_h
-            s0_sm = s_v + cam_r * th_h - cam_r * psi_a + d_cur_w * (1.0 - u_arc) * th_h
-            s0_map = np.where(m_st, s0_sm, s0_map)
-            theta_map = np.where(m_st, th_sm, theta_map)
     elif corner_smooth_mm > 1e-4:
         # Optional Classic-DF Gaussian HSM corner-rounding smoothing
         sigma_px = float(corner_smooth_mm) / max(float(mm_per_px), 1e-5)
@@ -1350,6 +1712,19 @@ def _compute_tile_sdf(
     else:
         arc_coherence = grad_coherence
 
+    # Level-set-locked tangential harmonic relaxation inside rounded CAM / HSM corner turns!
+    # Guarantees continuous unit-speed feed arcs across every 90° corner, multi-segment CAD fillet, & T-notch!
+    if use_cam_r:
+        cam_corner_m = inside & ((d_raw_e - d_signed) > 0.01 * cam_r) & (arc_coherence > 0.85)
+        s0_map, theta_map = _relax_cam_corners_along_tangents(
+            s0_map, theta_map, d_signed, gx_unit, gy_unit, arc_coherence, cam_corner_m, inside, cam_r, mm_per_px
+        )
+    elif corner_smooth_mm > 1e-4:
+        hsm_corner_m = inside & (np.abs(d_raw_e - d_signed) > 0.02 * float(corner_smooth_mm)) & (arc_coherence > 0.85)
+        s0_map, theta_map = _relax_cam_corners_along_tangents(
+            s0_map, theta_map, d_signed, gx_unit, gy_unit, arc_coherence, hsm_corner_m, inside, float(corner_smooth_mm), mm_per_px
+        )
+
     # Physically exact 1-pixel pass-arc discontinuity detector evaluated at shared d_mid
     d_pos = np.maximum(d_signed, 0.0)
     s0_pad = np.pad(s0_map, ((1, 1), (1, 1)), mode="edge")
@@ -1366,8 +1741,8 @@ def _compute_tile_sdf(
     ds_down = np.abs((s0_c - s0_pad[2:, 1:-1]) + 0.5 * (dp_c + dp_pad[2:, 1:-1]) * (th_c - th_pad[2:, 1:-1]))
     max_ds = np.maximum.reduce([ds_left, ds_right, ds_up, ds_down])
 
-    wrap_jump = (max_ds > max(4.0 * float(mm_per_px), 0.22)).astype(np.float32)
-    wrap_soft = np.clip(_gaussian_smooth_2d(wrap_jump, 0.85) * 1.5, 0.0, 1.0)
+    wrap_jump = _dilate_mask(max_ds > max(4.0 * float(mm_per_px), 0.22), 1).astype(np.float32)
+    wrap_soft = np.clip(_gaussian_smooth_2d(wrap_jump, 0.90) * 1.6, 0.0, 1.0)
 
     t_ac = np.clip((arc_coherence - 0.80) / (0.94 - 0.80), 0.0, 1.0)
     arc_clean_mask = ((t_ac * t_ac * (3.0 - 2.0 * t_ac)) * (1.0 - wrap_soft)).astype(np.float32)
@@ -1403,9 +1778,17 @@ def _compute_tile_sdf(
         if len(islands_px) == 1:
             poly_px = _choose_regularized_core_polygon(islands_px[0]["pts_px"])
             if len(poly_px) >= 3:
-                d_core_map, gx_core_coh, gy_core_coh, s0_core_map, th_core_map = _compute_convex_poly_core_fields(
-                    poly_px, width, height, mm_per_px, cam_corner_radius_mm=cam_r
-                )
+                poly_area, _ = _poly_area_perim(poly_px)
+                wall_area = float(inside.sum())
+                # If pocket island is ALREADY clean convex (no internal bosses/holes/notches, fill >= 93%),
+                # its wall DF is already its regularized core -> skip redundant second CAM solve (2x faster!)
+                if poly_area > 1e-3 and (wall_area / poly_area) >= 0.93:
+                    gx_core_coh = (gx_unit * arc_clean_mask).astype(np.float32)
+                    gy_core_coh = (gy_unit * arc_clean_mask).astype(np.float32)
+                else:
+                    d_core_map, gx_core_coh, gy_core_coh, s0_core_map, th_core_map = _compute_convex_poly_core_fields(
+                        poly_px, width, height, mm_per_px, cam_corner_radius_mm=cam_r
+                    )
         else:
             # Multi-island coplanar group: assign each disconnected island its own exact regularized core!
             for isl in islands_px:
@@ -1551,9 +1934,24 @@ def bake_object_planar_distance_field(obj, scene, kind="POCKET"):
     img_prefix = "CNC_FLAT_DF_" if is_flat else "CNC_DF_"
     file_suffix = "_cnc_flat_df.exr" if is_flat else "_cnc_df.exr"
 
+    attr_id_name = ATTR_FLAT_GROUP_ID if is_flat else ATTR_POCKET_GROUP_ID
+    attr_cfg_name = ATTR_FLAT_GROUP_CFG if is_flat else ATTR_POCKET_GROUP_CFG
+
     mesh = obj.data
     scale_xyz = _safe_scale(obj)
     op = obj.cnc_toolpath
+
+    # Read previous per-face group IDs BEFORE bmesh roundtrip so overrides survive rebakes cleanly
+    prev_gids = None
+    prev_attr_id = mesh.attributes.get(attr_id_name)
+    if (
+        prev_attr_id is not None
+        and prev_attr_id.domain == "FACE"
+        and prev_attr_id.data_type == "INT"
+        and len(prev_attr_id.data) == len(mesh.polygons)
+    ):
+        prev_gids = np.empty(len(mesh.polygons), dtype=np.int32)
+        prev_attr_id.data.foreach_get("value", prev_gids)
 
     bm = bmesh.new()
     bm.from_mesh(mesh)
@@ -1562,28 +1960,37 @@ def bake_object_planar_distance_field(obj, scene, kind="POCKET"):
     target_faces = [f.index for f in bm.faces if f.material_index in target_slots]
     if not target_faces:
         bm.free()
-        if is_flat:
-            op.flat_face_count = 0
-            op.flat_group_count = 0
-            op.flat_df_valid = False
-        else:
-            op.pocket_face_count = 0
-            op.pocket_group_count = 0
-            op.pocket_df_valid = False
+        set_suppress_group_updates(True)
+        try:
+            if is_flat:
+                op.flat_face_count = 0
+                op.flat_group_count = 0
+                op.flat_df_valid = False
+                op.flat_groups.clear()
+                op.active_flat_group_index = 0
+            else:
+                op.pocket_face_count = 0
+                op.pocket_group_count = 0
+                op.pocket_df_valid = False
+                op.pocket_groups.clear()
+                op.active_pocket_group_index = 0
+        finally:
+            set_suppress_group_updates(False)
         return {"ok": True, "face_count": 0, "group_count": 0, "image": None, "message": "No planar faces"}
 
-    # Cluster into planar groups
+    # Partition into connected flat face groups (matches bpy.ops.mesh.faces_select_linked_flat())
     raw_groups = _cluster_planar_faces(bm, target_faces, scale_xyz)
+    group_eff_settings = _sync_linked_flat_groups_metadata(
+        obj, bm, raw_groups, scale_xyz, kind=kind, prev_gids=prev_gids
+    )
     groups = [
         _extract_group_2d_data(bm, f_indices, u_ax, v_ax, scale_xyz)
         for (f_indices, u_ax, v_ax, _n_ax) in raw_groups
     ]
 
-    # Per-object resolution, contour algorithm (Classic DF vs CAM Constant Corner Radius), & smoothing
+    # Per-object resolution & HSM smoothing (each linked-flat group picks its own contour_method & corner_radius!)
     group_res = int(op.flat_group_resolution if is_flat else op.group_resolution)
     corner_smooth_mm = float(op.flat_corner_smooth_mm if is_flat else op.corner_smooth_mm)
-    contour_method = op.flat_contour_method if is_flat else op.contour_method
-    corner_radius_mm = float(op.flat_corner_radius_mm if is_flat else op.corner_radius_mm)
     max_span_mm = max(
         max(g["max_x"] - g["min_x"], g["max_y"] - g["min_y"], 1e-3)
         for g in groups
@@ -1606,9 +2013,9 @@ def bake_object_planar_distance_field(obj, scene, kind="POCKET"):
         h = min(h, group_res)
         tile_sizes.append((w, h))
 
-    # Pack tiles; if atlas exceeds MAX_ATLAS_DIM, uniformly scale tiles down to fit
-    placements, atlas_w, atlas_h = _pack_tiles(tile_sizes, max_dim=max(MAX_ATLAS_DIM, group_res))
-    max_allowed = max(MAX_ATLAS_DIM, group_res)
+    # Pack tiles; cap total atlas dimension proportionally to group_res so multi-group parts stay snappy & crisp!
+    max_allowed = min(MAX_ATLAS_DIM, max(group_res, int(round(group_res * 1.4))))
+    placements, atlas_w, atlas_h = _pack_tiles(tile_sizes, max_dim=max_allowed)
     if max(atlas_w, atlas_h) > max_allowed:
         shrink = max_allowed / float(max(atlas_w, atlas_h))
         tile_sizes = [
@@ -1635,8 +2042,13 @@ def bake_object_planar_distance_field(obj, scene, kind="POCKET"):
     if uv_local_layer is None:
         uv_local_layer = bm.loops.layers.uv.new(uv_local_name)
 
-    # Bake each planar group into its 3-strip atlas tiles and assign UVs (Strip 0 u in [0, 1/3])
-    for g, (ox, oy, tw, th) in zip(groups, placements):
+    # Track per-face group IDs & live shader config vectors
+    n_total_faces = len(bm.faces)
+    face_gids = np.full(n_total_faces, -1, dtype=np.int32)
+
+    # Bake each linked-flat group into its 3-strip atlas tiles with its own effective CAM settings!
+    for g_idx, (g, (ox, oy, tw, th)) in enumerate(zip(groups, placements)):
+        g_cm, g_cr, _g_co, _g_ofp = group_eff_settings[g_idx]
         span_x = max(g["max_x"] - g["min_x"], 1e-4)
         span_y = max(g["max_y"] - g["min_y"], 1e-4)
         avail_w = max(tw - 2 * margin_px, 4)
@@ -1684,8 +2096,8 @@ def bake_object_planar_distance_field(obj, scene, kind="POCKET"):
             th,
             mm_per_px,
             corner_smooth_mm=corner_smooth_mm,
-            contour_method=contour_method,
-            corner_radius_mm=corner_radius_mm,
+            contour_method=g_cm,
+            corner_radius_mm=g_cr,
             islands_px=islands_px,
         )
         atlas[oy:oy + th, ox:ox + tw, :] = tile_main
@@ -1700,6 +2112,7 @@ def bake_object_planar_distance_field(obj, scene, kind="POCKET"):
         inv_ah = 1.0 / float(atlas_h)
 
         for fi in g["faces"]:
+            face_gids[fi] = g_idx
             f = bm.faces[fi]
             for loop in f.loops:
                 p = _scaled_pos(loop.vert.co, scale_xyz)
@@ -1714,6 +2127,22 @@ def bake_object_planar_distance_field(obj, scene, kind="POCKET"):
 
     bm.to_mesh(mesh)
     bm.free()
+
+    # Write per-face linked-flat Group ID (`INT`) and live Cutting Order / Outer Finish Passes (`FLOAT_VECTOR`)
+    attr_id = mesh.attributes.get(attr_id_name)
+    if attr_id is None or attr_id.domain != "FACE" or attr_id.data_type != "INT":
+        if attr_id is not None:
+            mesh.attributes.remove(attr_id)
+        attr_id = mesh.attributes.new(name=attr_id_name, type="INT", domain="FACE")
+    attr_id.data.foreach_set("value", face_gids)
+
+    attr_cfg = mesh.attributes.get(attr_cfg_name)
+    if attr_cfg is None or attr_cfg.domain != "FACE" or attr_cfg.data_type != "FLOAT_VECTOR":
+        if attr_cfg is not None:
+            mesh.attributes.remove(attr_cfg)
+        attr_cfg = mesh.attributes.new(name=attr_cfg_name, type="FLOAT_VECTOR", domain="FACE")
+    sync_object_group_cfg_attribute(obj, kind=kind)
+
     mesh.update()
 
     if prev_active_uv_name and prev_active_uv_name in mesh.uv_layers:

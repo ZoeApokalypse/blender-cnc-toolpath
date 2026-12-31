@@ -6,10 +6,16 @@ from collections import deque
 
 import bmesh
 import bpy
-from bpy.props import StringProperty
+from bpy.props import IntProperty, StringProperty
 from mathutils import Vector
 
-from .constants import ADDON_VERSION, SIDEWALL_AXIS_VECTORS
+from .constants import (
+    ADDON_VERSION,
+    ATTR_FLAT_GROUP_ID,
+    ATTR_POCKET_GROUP_ID,
+    GROUP_OVERRIDE_INHERIT,
+    SIDEWALL_AXIS_VECTORS,
+)
 from .geometry_chamfer import (
     build_object_chamfer_uvs,
     get_chamfer_material_indices,
@@ -28,6 +34,9 @@ from .geometry_pocket import (
     get_flat_material_indices,
     get_pocket_material_indices,
     is_flat_material,
+    resolve_face_group_effective,
+    set_suppress_group_updates,
+    sync_object_group_cfg_attribute,
 )
 from .geometry_sidewall import (
     build_object_sidewall_uvs,
@@ -841,6 +850,169 @@ class CNC_OT_resync_base(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class CNC_OT_select_face_group(bpy.types.Operator):
+    bl_idname = "cnc_toolpath.select_face_group"
+    bl_label = "Select Face Group"
+    bl_description = "Highlight and select all faces belonging to this linked-flat face group in Edit Mode"
+    bl_options = {"REGISTER", "UNDO"}
+
+    kind: StringProperty(name="Surface Kind", default="POCKET")
+    group_index: IntProperty(name="Group Index", default=-1)
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return obj is not None and obj.type == "MESH"
+
+    def execute(self, context):
+        obj = context.active_object
+        op = obj.cnc_toolpath
+        is_flat = (self.kind == "FLAT")
+        coll = op.flat_groups if is_flat else op.pocket_groups
+        g_idx = self.group_index if self.group_index >= 0 else (op.active_flat_group_index if is_flat else op.active_pocket_group_index)
+        if g_idx < 0 or g_idx >= len(coll):
+            return {"CANCELLED"}
+
+        attr_id_name = ATTR_FLAT_GROUP_ID if is_flat else ATTR_POCKET_GROUP_ID
+        if obj.mode != "EDIT":
+            bpy.ops.object.mode_set(mode="EDIT")
+        context.tool_settings.mesh_select_mode = (False, False, True)
+
+        bm = bmesh.from_edit_mesh(obj.data)
+        bm.faces.ensure_lookup_table()
+        gid_lay = bm.faces.layers.int.get(attr_id_name)
+        if gid_lay is None:
+            self.report({"WARNING"}, tr("Needs Update"))
+            return {"CANCELLED"}
+
+        count = 0
+        first_face = None
+        for f in bm.faces:
+            match = (int(f[gid_lay]) == g_idx)
+            f.select = match
+            if match:
+                count += 1
+                if first_face is None:
+                    first_face = f
+        if first_face is not None:
+            bm.faces.active = first_face
+        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+        self.report({"INFO"}, f"{tr('Selected faces')}: {count} ({coll[g_idx].name})")
+        return {"FINISHED"}
+
+
+class CNC_OT_pick_face_group(bpy.types.Operator):
+    bl_idname = "cnc_toolpath.pick_face_group"
+    bl_label = "Pick from Selected Face"
+    bl_description = "Focus the linked-flat face group containing the currently selected face in Edit Mode"
+    bl_options = {"REGISTER", "UNDO"}
+
+    kind: StringProperty(name="Surface Kind", default="POCKET")
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return context.mode == "EDIT_MESH" and obj is not None and obj.type == "MESH"
+
+    def execute(self, context):
+        obj = context.active_object
+        op = obj.cnc_toolpath
+        bm = bmesh.from_edit_mesh(obj.data)
+        bm.faces.ensure_lookup_table()
+
+        candidates = []
+        if bm.faces.active is not None and bm.faces.active.select:
+            candidates.append(bm.faces.active)
+        candidates.extend(f for f in bm.faces if f.select and f != bm.faces.active)
+        if not candidates:
+            self.report({"WARNING"}, tr("Please select at least one face in Edit Mode"))
+            return {"CANCELLED"}
+
+        search_order = [("FLAT", ATTR_FLAT_GROUP_ID), ("POCKET", ATTR_POCKET_GROUP_ID)] if self.kind == "FLAT" else [("POCKET", ATTR_POCKET_GROUP_ID), ("FLAT", ATTR_FLAT_GROUP_ID)]
+        for k_name, attr_name in search_order:
+            gid_lay = bm.faces.layers.int.get(attr_name)
+            if gid_lay is None:
+                continue
+            coll = op.flat_groups if k_name == "FLAT" else op.pocket_groups
+            for f in candidates:
+                gid = int(f[gid_lay])
+                if 0 <= gid < len(coll):
+                    if k_name == "FLAT":
+                        op.active_flat_group_index = gid
+                    else:
+                        op.active_pocket_group_index = gid
+                    context.scene.cnc_toolpath.active_ui_tab = k_name
+                    self.report({"INFO"}, f"{tr('Face Group')}: {coll[gid].name} ({coll[gid].face_count} {tr('Faces')})")
+                    return {"FINISHED"}
+
+        self.report({"WARNING"}, tr("Selected face does not belong to any baked Pocket or Flat group"))
+        return {"CANCELLED"}
+
+
+class CNC_OT_reset_face_group(bpy.types.Operator):
+    bl_idname = "cnc_toolpath.reset_face_group"
+    bl_label = "Reset Group Override"
+    bl_description = "Reset this linked-flat face group back to inheriting all object-level settings"
+    bl_options = {"REGISTER", "UNDO"}
+
+    kind: StringProperty(name="Surface Kind", default="POCKET")
+    group_index: IntProperty(name="Group Index", default=-1)
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return obj is not None and obj.type == "MESH"
+
+    def execute(self, context):
+        obj = context.active_object
+        scene = context.scene
+        op = obj.cnc_toolpath
+        is_flat = (self.kind == "FLAT")
+        coll = op.flat_groups if is_flat else op.pocket_groups
+        g_idx = self.group_index if self.group_index >= 0 else (op.active_flat_group_index if is_flat else op.active_pocket_group_index)
+        if g_idx < 0 or g_idx >= len(coll):
+            return {"CANCELLED"}
+
+        g_item = coll[g_idx]
+        prev_eff = resolve_face_group_effective(op, g_item, is_flat=is_flat)
+        obj_cr = float(op.flat_corner_radius_mm if is_flat else op.corner_radius_mm)
+        obj_ofp = int(op.flat_outer_finish_passes if is_flat else op.outer_finish_passes)
+
+        set_suppress_group_updates(True)
+        try:
+            g_item.contour_method = GROUP_OVERRIDE_INHERIT
+            g_item.use_custom_corner_radius = False
+            g_item.corner_radius_mm = obj_cr
+            g_item.cutting_order = GROUP_OVERRIDE_INHERIT
+            g_item.use_custom_outer_passes = False
+            g_item.outer_finish_passes = obj_ofp
+        finally:
+            set_suppress_group_updates(False)
+
+        new_eff = resolve_face_group_effective(op, g_item, is_flat=is_flat)
+        need_rebake = (prev_eff[0] != new_eff[0]) or (abs(prev_eff[1] - new_eff[1]) > 1e-4)
+
+        if need_rebake:
+            was_edit = (obj.mode == "EDIT")
+            if was_edit:
+                bpy.ops.object.mode_set(mode="OBJECT")
+            if is_flat:
+                res = bake_object_flat_distance_field(obj, scene)
+                update_flat_material_image(obj, res.get("image"), scene)
+                push_object_flat_params(obj, scene)
+            else:
+                res = bake_object_pocket_distance_field(obj, scene)
+                update_pocket_material_image(obj, res.get("image"), scene)
+                push_object_pocket_params(obj, scene)
+            if was_edit:
+                bpy.ops.object.mode_set(mode="EDIT")
+        else:
+            sync_object_group_cfg_attribute(obj, kind=self.kind)
+
+        self.report({"INFO"}, f"{tr('Reset Group Override')}: {g_item.name}")
+        return {"FINISHED"}
+
+
 class CNC_OT_select_object(bpy.types.Operator):
     bl_idname = "cnc_toolpath.select_object"
     bl_label = "Select Object"
@@ -880,5 +1052,8 @@ CLASSES = (
     CNC_OT_update_selected,
     CNC_OT_update_all,
     CNC_OT_resync_base,
+    CNC_OT_select_face_group,
+    CNC_OT_pick_face_group,
+    CNC_OT_reset_face_group,
     CNC_OT_select_object,
 )

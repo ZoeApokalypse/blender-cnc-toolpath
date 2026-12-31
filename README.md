@@ -8,6 +8,14 @@ A physically grounded procedural CNC machining & horological decorative toolmark
 
 ---
 
+## Per-Face-Group CAM Overrides & Fixed Corner Feed Arcs (v2.5.1)
+
+![Per-Linked-Flat-Group CAM Overrides, Adjustable Corner Radius & Continuous Corner Feed Arcs](CNC_v251_per_group_showcase.jpg)
+
+*Top-left: Continuous cycloidal feed arcs across every 90° CAM corner and bolt-hole T-notch (v2.5.1 level-set tangential relaxation) · Top-right: Single object & single material slot per surface type with independent per-linked-flat-face-group overrides (center triangle `CAM R2.8mm`, side triangles `Classic DF`, bezel `CAM R1.6mm + Inside-Out`, lower step `Classic DF + Outside-In`) · Bottom: Adjustable turning corner radius (`R = 1.1 mm` vs `R = 3.2 mm`).*
+
+---
+
 ## CAM Contour & Roughness Gain Showcase / CAM 工艺与粗糙度增益对比 (v2.5.0)
 
 ![CAM Constant Corner Radius, Inside-Out Cutting Order & Roughness Gain Showcase](CNC_v25_cam_comparison.jpg)
@@ -28,7 +36,8 @@ A physically grounded procedural CNC machining & horological decorative toolmark
 
 - **6 Independent Per-Object Surface Types / 六大独立单物体加工类型**
   - **Pocket (`凹腔` / `_刀路`)** & **Flat Face (`平面` / `_平面`)**: Separate UV maps and 3-strip EXR distance-field caches so inner recessed pockets and outer planar faces run independent strategies on the same mesh. Supports **5 real-world milling modes**:
-    - `Contour Offset` (沿边轮廓) — now featuring selectable **`Classic Distance Field`** (`经典距离场 · 定圆心`) vs **`CAM Constant Corner Radius`** (`CAM 恒定圆角转弯 · 动圆心`, real morphological rolling-ball offsetting where every pass maintains constant turning radius `r_c` with moving arc centers all the way to the core!) and **`Outside-In` / `Inside-Out`** (`由外向内 / 由内向外`) cutting order with pass-overwrite asymmetry and regularized inner core passes cleanly overwritten by outer finish passes (`Outer Finish Passes`).
+    - `Contour Offset` (沿边轮廓) — featuring selectable **`Classic Distance Field`** (`经典距离场 · 定圆心`) vs **`CAM Constant Corner Radius`** (`CAM 恒定圆角转弯 · 动圆心`, real morphological rolling-ball offsetting where every pass maintains an adjustable turning corner radius `r_c` with moving arc centers all the way to the core!) and **`Outside-In` / `Inside-Out`** (`由外向内 / 由内向外`) cutting order with pass-overwrite asymmetry and regularized inner core passes cleanly overwritten by outer finish passes (`Outer Finish Passes`).
+    - **Per-Linked-Flat Face Group Overrides (`面组独立设置 · 相连平展面`)** *(New in v2.5.1)*: Even when multiple flat islands on the same object share the same `Pocket` or `Flat Face` surface type (and single material slot), each connected flat face group (matching `faces_select_linked_flat`) can independently override **`Classic Distance Field` vs `CAM Constant Corner Radius`**, **`CAM Corner Radius (mm)`**, and **`Outside-In` vs `Inside-Out`** cutting order (zero-rebake `< 1 ms` live switching via mesh face attributes, plus viewport `Select Face Group` / `Pick Selected Face` tools).
     - `Parallel Finish` (平行往复)
     - `Continuous Spiral` (连续螺旋)
     - `Face Mill` (面铣飞刀 + 后刀面交叉网纹)
@@ -44,7 +53,7 @@ A physically grounded procedural CNC machining & horological decorative toolmark
   - **Fillet (`圆角` / `_圆角`)**: Two-rail harmonic Laplace unwrapping on triangulated CAD meshes with `Ball-Nose Flowline` (球刀等高流线) and `Form Radius Cutter` (成型圆角刀) modes.
   - **Chamfer (`倒角` / `_倒角`)**: `Single-Pass Chamfer` (45° helical flute marks + longitudinal edge witness grooves) and `Multi-Pass Stepped` modes.
 - **Physically Grounded Toolmark Optics / 物理级微观刀纹与光学**
-  - True non-circular **cycloidal bottom-cutter feed arcs** controlled by `Feed / RPM (mm/tooth)` across all 5 planar modes.
+  - True non-circular **cycloidal bottom-cutter feed arcs** controlled by `Feed / RPM (mm/tooth)` across all 5 planar modes — enhanced in **v2.5.1** with level-set-locked tangential harmonic relaxation so feed arcs remain 100% continuous around 90° CAM corners, multi-segment CAD fillets, and tight T-notches (plus 13×–31× faster multi-group CAM baking).
   - Independent `Junction Mark` (交汇接刀痕) control strictly confined to converging medial axes.
   - **Roughness Gain & Weight (`粗糙度增益` & `粗糙度增益权重`)** *(New in v2.5.0)*: Signed roughness gain (`-0.50` to `+0.50`) applied to blade-swept areas with bimodal contrast weight (`0.0` uniform → `0.5` linear → `1.0` crisp trough-vs-ridge isolation) acting simultaneously on both main toolpaths and orthogonal bottom-cutter feed arcs (and supported across Pocket, Flat, Sidewall, Fillet, and Chamfer).
   - **Non-destructive Universal BSDF Sync**: Works with **Metallic BSDF**, **Principled BSDF**, **Glossy BSDF**, and multi-BSDF `Mix Shader` trees while preserving pre-linked Normal/Bump maps, CurveMappings, hemisphere-aligned Tangents, Screen-blended Anisotropy, and strictly zero-mean symmetric Roughness blending (when `Roughness Gain = 0`).

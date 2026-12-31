@@ -16,6 +16,7 @@ from .constants import (
     DECORATIVE_MODE_PERLAGE,
     DECORATIVE_MODE_WAVE_GUILLOCHE,
     FILLET_MODE_BALL_NOSE,
+    GROUP_OVERRIDE_INHERIT,
     PANEL_CATEGORY,
     PANEL_LABEL,
     POCKET_MODE_CONTOUR,
@@ -27,9 +28,52 @@ from .constants import (
 from .geometry_chamfer import get_chamfer_material_indices
 from .geometry_decorative import get_decorative_material_indices
 from .geometry_fillet import get_fillet_material_indices
-from .geometry_pocket import get_flat_material_indices, get_pocket_material_indices
+from .geometry_pocket import (
+    get_flat_material_indices,
+    get_pocket_material_indices,
+    resolve_face_group_effective,
+)
 from .geometry_sidewall import get_sidewall_material_indices
 from .translations import tr
+
+
+def _format_group_override_badge(op, item, is_flat):
+    has_override = (
+        item.contour_method != GROUP_OVERRIDE_INHERIT
+        or item.use_custom_corner_radius
+        or item.cutting_order != GROUP_OVERRIDE_INHERIT
+        or item.use_custom_outer_passes
+    )
+    if not has_override:
+        return tr("Follow Object"), "MESH_GRID"
+
+    eff_cm, eff_cr, eff_co, _eff_ofp = resolve_face_group_effective(op, item, is_flat=is_flat)
+    parts = []
+    if item.contour_method != GROUP_OVERRIDE_INHERIT or item.use_custom_corner_radius:
+        if eff_cm == CONTOUR_METHOD_CAM_RADIUS:
+            parts.append(f"CAM R{eff_cr:.2g}")
+        else:
+            parts.append(tr("Classic DF Tag"))
+    if item.cutting_order != GROUP_OVERRIDE_INHERIT or item.use_custom_outer_passes:
+        parts.append(tr("In-Out Tag") if eff_co == CUTTING_ORDER_INSIDE_OUT else tr("Out-In Tag"))
+    return " · ".join(parts) if parts else tr("Follow Object"), "PINNED"
+
+
+class CNC_UL_face_group_list(bpy.types.UIList):
+    """Compact linked-flat face group list showing face count and live CAM override badges."""
+
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        is_flat = (item.kind == "FLAT")
+        badge_txt, badge_icon = _format_group_override_badge(data, item, is_flat)
+        if self.layout_type in {"DEFAULT", "COMPACT"}:
+            row = layout.row(align=True)
+            row.prop(item, "name", text="", emboss=False, icon=badge_icon)
+            sub_cnt = row.row(align=True)
+            sub_cnt.alignment = "RIGHT"
+            sub_cnt.label(text=f"{item.face_count}{tr('Faces')} | {badge_txt}")
+        elif self.layout_type == "GRID":
+            layout.alignment = "CENTER"
+            layout.label(text=item.name, icon=badge_icon)
 
 
 def _surface_flags(obj):
@@ -59,6 +103,11 @@ class CNC_PT_main_panel(bpy.types.Panel):
         if is_flat:
             fc = op.flat_face_count
             gc = op.flat_group_count
+            df_valid = op.flat_df_valid
+            kind_str = "FLAT"
+            groups_coll = op.flat_groups
+            groups_prop = "flat_groups"
+            active_idx_prop = "active_flat_group_index"
             mode_prop = "flat_mode"
             cm_prop = "flat_contour_method"
             cr_prop = "flat_corner_radius_mm"
@@ -86,6 +135,11 @@ class CNC_PT_main_panel(bpy.types.Panel):
         else:
             fc = op.pocket_face_count
             gc = op.pocket_group_count
+            df_valid = op.pocket_df_valid
+            kind_str = "POCKET"
+            groups_coll = op.pocket_groups
+            groups_prop = "pocket_groups"
+            active_idx_prop = "active_pocket_group_index"
             mode_prop = "pocket_mode"
             cm_prop = "contour_method"
             cr_prop = "corner_radius_mm"
@@ -116,8 +170,14 @@ class CNC_PT_main_panel(bpy.types.Panel):
         cur_co = getattr(op, co_prop)
 
         if has_assigned:
-            status_txt = f"{tr('Ready')} · {fc} {tr('Faces')} / {gc} {tr('Groups')}"
-            layout.label(text=status_txt, icon="CHECKMARK")
+            if df_valid:
+                status_txt = f"{tr('Ready')} · {fc} {tr('Faces')} / {gc} {tr('Groups')}"
+                layout.label(text=status_txt, icon="CHECKMARK")
+            else:
+                row_st = layout.row(align=True)
+                row_st.alert = True
+                row_st.label(text=f"{tr('Needs Update')} · {fc} {tr('Faces')} / {gc} {tr('Groups')}", icon="ERROR")
+                row_st.operator("cnc_toolpath.update_selected", text="", icon="FILE_REFRESH")
         else:
             layout.label(text="Not assigned on active object yet (assign in Edit Mode)", icon="INFO")
 
@@ -130,7 +190,9 @@ class CNC_PT_main_panel(bpy.types.Panel):
             if cur_cm == CONTOUR_METHOD_CAM_RADIUS:
                 row_r = b_strat.row(align=True)
                 row_r.prop(op, cr_prop)
-                row_r.operator("cnc_toolpath.update_selected", text="", icon="FILE_REFRESH")
+                sub_ref = row_r.row(align=True)
+                sub_ref.alert = has_assigned and not df_valid
+                sub_ref.operator("cnc_toolpath.update_selected", text="", icon="FILE_REFRESH")
             row_ord = b_strat.row(align=True)
             row_ord.prop(op, co_prop, expand=True)
             if cur_co == CUTTING_ORDER_INSIDE_OUT:
@@ -157,6 +219,69 @@ class CNC_PT_main_panel(bpy.types.Panel):
             col.prop(op, angle_prop)
             col.prop(op, diam_prop)
 
+        # 1B. Per-Linked-Flat Face Group Overrides (independent DF algorithm, corner radius & cutting order!)
+        if len(groups_coll) > 0 and cur_mode in (POCKET_MODE_CONTOUR, POCKET_MODE_PARALLEL, POCKET_MODE_SPIRAL):
+            b_grp = layout.box()
+            row_gh = b_grp.row(align=True)
+            row_gh.label(text=f"{tr('Face Groups (Linked Flat)')} ({len(groups_coll)})", icon="OUTLINER_DATA_MESH")
+            if obj.mode == "EDIT":
+                op_pick = row_gh.operator("cnc_toolpath.pick_face_group", text="", icon="EYEDROPPER")
+                op_pick.kind = kind_str
+
+            b_grp.template_list(
+                "CNC_UL_face_group_list",
+                kind_str,
+                op,
+                groups_prop,
+                op,
+                active_idx_prop,
+                rows=3,
+                maxrows=5,
+            )
+
+            active_g_idx = getattr(op, active_idx_prop)
+            if 0 <= active_g_idx < len(groups_coll):
+                g_item = groups_coll[active_g_idx]
+                eff_cm, _eff_cr, eff_co, _eff_ofp = resolve_face_group_effective(op, g_item, is_flat=is_flat)
+
+                row_ga = b_grp.row(align=True)
+                op_sel = row_ga.operator("cnc_toolpath.select_face_group", text="Select Face Group", icon="RESTRICT_SELECT_OFF")
+                op_sel.kind = kind_str
+                op_sel.group_index = active_g_idx
+                if obj.mode == "EDIT":
+                    op_pk = row_ga.operator("cnc_toolpath.pick_face_group", text="Pick Selected Face", icon="EYEDROPPER")
+                    op_pk.kind = kind_str
+                op_rst = row_ga.operator("cnc_toolpath.reset_face_group", text="", icon="LOOP_BACK")
+                op_rst.kind = kind_str
+                op_rst.group_index = active_g_idx
+
+                col_go = b_grp.column(align=True)
+                if cur_mode == POCKET_MODE_CONTOUR:
+                    col_go.prop(g_item, "contour_method")
+                    if eff_cm == CONTOUR_METHOD_CAM_RADIUS:
+                        row_gr = col_go.row(align=True)
+                        if g_item.contour_method == GROUP_OVERRIDE_INHERIT:
+                            row_gr.prop(g_item, "use_custom_corner_radius", text="")
+                            sub_rad = row_gr.row(align=True)
+                            sub_rad.enabled = g_item.use_custom_corner_radius
+                            sub_rad.prop(g_item, "corner_radius_mm")
+                        else:
+                            row_gr.prop(g_item, "corner_radius_mm")
+                        sub_gref = row_gr.row(align=True)
+                        sub_gref.alert = has_assigned and not df_valid
+                        sub_gref.operator("cnc_toolpath.update_selected", text="", icon="FILE_REFRESH")
+
+                col_go.prop(g_item, "cutting_order")
+                if cur_mode == POCKET_MODE_CONTOUR and eff_co == CUTTING_ORDER_INSIDE_OUT:
+                    if g_item.cutting_order == GROUP_OVERRIDE_INHERIT:
+                        row_gof = col_go.row(align=True)
+                        row_gof.prop(g_item, "use_custom_outer_passes", text="")
+                        sub_of = row_gof.row(align=True)
+                        sub_of.enabled = g_item.use_custom_outer_passes
+                        sub_of.prop(g_item, "outer_finish_passes")
+                    else:
+                        col_go.prop(g_item, "outer_finish_passes")
+
         # 2. Primary Profile
         b_prof = layout.box()
         b_prof.label(text="Primary Profile", icon="MOD_WAVE")
@@ -167,7 +292,9 @@ class CNC_PT_main_panel(bpy.types.Panel):
         if cur_mode == POCKET_MODE_CONTOUR and cur_cm == CONTOUR_METHOD_CLASSIC:
             row_cs = col.row(align=True)
             row_cs.prop(op, cs_prop)
-            row_cs.operator("cnc_toolpath.update_selected", text="", icon="FILE_REFRESH")
+            sub_csref = row_cs.row(align=True)
+            sub_csref.alert = has_assigned and not df_valid
+            sub_csref.operator("cnc_toolpath.update_selected", text="", icon="FILE_REFRESH")
 
         # 3. Bottom Feed Arcs & Micro Detail
         b_feed = layout.box()
@@ -536,6 +663,7 @@ class CNC_PT_system_settings(bpy.types.Panel):
 
 
 CLASSES = (
+    CNC_UL_face_group_list,
     CNC_PT_main_panel,
     CNC_PT_object_status,
     CNC_PT_system_settings,

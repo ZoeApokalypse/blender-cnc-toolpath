@@ -106,6 +106,62 @@ _ENTRIES = {
     "Outer Finish Passes": ("外圈覆盖刀数", "外周仕上げパス数"),
     "Roughness Gain": ("粗糙度增益", "粗さゲイン"),
     "Roughness Gain Weight": ("粗糙度增益权重", "粗さゲイン重み"),
+
+    # Per-Face-Group (Linked Flat) CAM Overrides (v2.5.1)
+    "Face Groups (Linked Flat)": ("面组独立设置 (相连平展面)", "面グループ個別設定 (連結平坦面)"),
+    "Face Group": ("面组", "面グループ"),
+    "Follow Object": ("跟随物体默认", "オブジェクト設定を継承"),
+    "Classic DF Tag": ("经典", "固定R"),
+    "In-Out Tag": ("内→外", "内→外"),
+    "Out-In Tag": ("外→内", "外→内"),
+    "Select Face Group": ("选中面组", "面グループ選択"),
+    "Pick Selected Face": ("吸取所选面", "選択面から取得"),
+    "Pick from Selected Face": ("从所选面定位面组", "選択面からグループ特定"),
+    "Reset Group Override": ("重置面组为默认", "グループ設定をリセット"),
+    "Custom Corner Radius": ("自定义转弯圆角半径", "個別コーナーR半径"),
+    "Custom Outer Passes": ("自定义外圈覆盖刀数", "個別外周仕上げパス数"),
+    "Selected face does not belong to any baked Pocket or Flat group": (
+        "当前选中的面不属于已烘焙的凹腔或平面面组",
+        "選択中の面はベイク済みポケットまたは平面グループに属していません",
+    ),
+    "Highlight and select all faces belonging to this linked-flat face group in Edit Mode": (
+        "在编辑模式下高亮选中该相连平展面组包含的所有面，方便辨认位置",
+        "この連結平坦面グループに属するすべての面を編集モードでハイライト選択",
+    ),
+    "Focus the linked-flat face group containing the currently selected face in Edit Mode": (
+        "根据编辑模式下当前选中的面，自动定位到对应的相连平展面组",
+        "編集モードで選択中の面から対応する連結平坦面グループを自動選択",
+    ),
+    "Reset this linked-flat face group back to inheriting all object-level settings": (
+        "将该面组的算法、圆角半径与走刀顺序全部重置为跟随物体默认",
+        "この面グループのアルゴリズム・R半径・加工順序をすべて継承に戻す",
+    ),
+    "Override Classic Distance Field vs CAM Constant Corner Radius strictly for this linked-flat face group": (
+        "仅针对当前相连平展面组单独切换“经典距离场 (定圆心)”与“CAM 恒定圆角转弯 (动圆心)”",
+        "この連結平坦面グループのみでクラシック距離場と CAM 一定コーナーRを個別切替",
+    ),
+    "Turning corner arc radius for this linked-flat face group (click Refresh after changing)": (
+        "当前面组专属的 CAM 转弯圆角半径（调整后点击右侧刷新生效）",
+        "この面グループ専用の CAM コーナーR半径（変更後は更新ボタンで反映）",
+    ),
+    "Live real-time Outside-In / Inside-Out cutting direction override strictly for this face group": (
+        "仅针对当前面组实时切换由内向外 / 由外向内走刀方向（无需重新烘焙，即时生效）",
+        "この面グループのみで内から外／外から内の加工方向をリアルタイム個別切替（再ベイク不要）",
+    ),
+    "Number of outer contour finish passes overwriting the regularized inner core on this face group": (
+        "当前面组在由内向外模式下用于覆盖内部规整核心的外圈精修刀数（实时生效）",
+        "この面グループで内から外へ時に内部コアを上書きする外周仕上げパス数（リアルタイム反映）",
+    ),
+    "Override CAM turning corner radius strictly for this face group": (
+        "为当前面组启用独立的 CAM 转弯圆角半径覆盖",
+        "この面グループに個別の CAM コーナーR半径を適用",
+    ),
+    "Override Outer Finish Passes count strictly for this face group": (
+        "为当前面组启用独立的外圈覆盖刀数",
+        "この面グループに個別の外周仕上げパス数を適用",
+    ),
+    "Inherit the object-level Contour Algorithm": ("跟随物体级的轮廓距离场算法设置", "オブジェクト全体の輪郭距離場アルゴリズムを継承"),
+    "Inherit the object-level Cutting Order": ("跟随物体级的走刀顺序设置", "オブジェクト全体の加工順序を継承"),
     "Choose Classic Distance Field (fixed outer corner centers) or CAM Constant Corner Radius (moving arc centers per pass)": (
         "选择“经典距离场”（转角圆心锚定最外圈轮廓）或“CAM 恒定圆角转弯”（每圈转弯保持恒定圆角半径且圆心随轮廓向内移动）",
         "クラシック距離場（外周固定中心）または CAM 一定コーナーR（各パスで一定R・移動中心）を選択",

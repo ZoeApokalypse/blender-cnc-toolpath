@@ -8,6 +8,8 @@ import bpy
 
 from .constants import (
     ATTR_DECORATIVE_U,
+    ATTR_FLAT_GROUP_CFG,
+    ATTR_POCKET_GROUP_CFG,
     ATTR_SIDEWALL_AXIS,
     CHAMFER_MAT_SUFFIX,
     CHAMFER_MODE_INDEX,
@@ -94,6 +96,7 @@ from .constants import (
     ROLE_POCKET_DF_UV_AUX,
     ROLE_POCKET_DF_UV_CORE,
     ROLE_POCKET_GROUP,
+    ROLE_POCKET_GROUP_CFG_ATTR,
     ROLE_POCKET_LOCAL_UV,
     ROLE_POCKET_ROUGH_ADD,
     ROLE_POCKET_ROUGH_BASE,
@@ -120,7 +123,7 @@ from .constants import (
 from .geometry_chamfer import is_chamfer_material
 from .geometry_decorative import is_decorative_material
 from .geometry_fillet import is_fillet_material
-from .geometry_pocket import is_flat_material, is_pocket_material
+from .geometry_pocket import is_flat_material, is_pocket_material, sync_object_group_cfg_attribute
 from .geometry_sidewall import is_sidewall_material
 from .shaders_decorative import ensure_decorative_node_group
 
@@ -407,10 +410,11 @@ def ensure_pocket_node_group(force_rebuild=False):
             if item.item_type == "SOCKET" and item.in_out == "INPUT"
         }
         if (
-            ng.get("cnc_ng_version") == "2.5.0"
+            ng.get("cnc_ng_version") == "2.5.1"
             and "距离场辅助" in in_names
             and "距离场弧长" in in_names
             and "距离场核心" in in_names
+            and "面组配置" in in_names
             and "走刀顺序" in in_names
             and "外圈精修刀数" in in_names
             and "粗糙度增益" in in_names
@@ -433,6 +437,7 @@ def ensure_pocket_node_group(force_rebuild=False):
     _add_socket(ng, "距离场核心弧长", "INPUT", "NodeSocketFloat", default=0.0)
     _add_socket(ng, "距离场核心转角", "INPUT", "NodeSocketFloat", default=0.0)
     _add_socket(ng, "局部平面坐标", "INPUT", "NodeSocketVector", default=(0.0, 0.0, 0.0))
+    _add_socket(ng, "面组配置", "INPUT", "NodeSocketVector", default=(0.0, 0.0, 0.0))
     _add_socket(ng, "凹腔模式", "INPUT", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=4.0)
     _add_socket(ng, "走刀顺序", "INPUT", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=1.0)
     _add_socket(ng, "外圈精修刀数", "INPUT", "NodeSocketFloat", default=float(DEFAULT_OUTER_FINISH_PASSES), min_val=0.0, max_val=8.0)
@@ -547,17 +552,26 @@ def ensure_pocket_node_group(force_rebuild=False):
     blunt_safe = _new_math(nodes, "MAXIMUM", (-2080, -500), val1=0.15)
     links.new(g_in.outputs["刀具截面圆钝度"], blunt_safe.inputs[0])
 
+    # Per-face-group live override vector (X=cutting_order, Y=outer_finish_passes, Z=valid)
+    sep_gcfg = nodes.new("ShaderNodeSeparateXYZ")
+    sep_gcfg.location = (-2380, 1660)
+    links.new(g_in.outputs["面组配置"], sep_gcfg.inputs["Vector"])
+    has_gcfg = _new_math(nodes, "GREATER_THAN", (-2240, 1740), val1=0.5)
+    links.new(sep_gcfg.outputs["Z"], has_gcfg.inputs[0])
+    eff_order_out = _link_mix_float(nodes, links, has_gcfg.outputs[0], g_in.outputs["走刀顺序"], sep_gcfg.outputs["X"], (-2240, 1620))
+    eff_outer_out = _link_mix_float(nodes, links, has_gcfg.outputs[0], g_in.outputs["外圈精修刀数"], sep_gcfg.outputs["Y"], (-2240, 1500))
+
     # Cutting Order flags: 0 = Outside-In (由外向内), 1 = Inside-Out (由内向外)
     is_inout = _new_math(nodes, "GREATER_THAN", (-2080, 1660), val1=0.5)
-    links.new(g_in.outputs["走刀顺序"], is_inout.inputs[0])
+    links.new(eff_order_out, is_inout.inputs[0])
     has_outer_fin = _new_math(nodes, "GREATER_THAN", (-2080, 1540), val1=0.5)
-    links.new(g_in.outputs["外圈精修刀数"], has_outer_fin.inputs[0])
+    links.new(eff_outer_out, has_outer_fin.inputs[0])
     inout_core_en = _new_math(nodes, "MULTIPLY", (-1880, 1620))
     links.new(is_inout.outputs[0], inout_core_en.inputs[0])
     links.new(has_outer_fin.outputs[0], inout_core_en.inputs[1])
 
     outer_cnt_pos = _new_math(nodes, "MAXIMUM", (-1880, 1740), val1=0.0)
-    links.new(g_in.outputs["外圈精修刀数"], outer_cnt_pos.inputs[0])
+    links.new(eff_outer_out, outer_cnt_pos.inputs[0])
     w_outer_mm = _new_math(nodes, "MULTIPLY", (-1700, 1700))
     links.new(outer_cnt_pos.outputs[0], w_outer_mm.inputs[0])
     links.new(safe_step.outputs[0], w_outer_mm.inputs[1])
@@ -1487,7 +1501,7 @@ def ensure_pocket_node_group(force_rebuild=False):
     links.new(r_gain_delta, g_out.inputs["粗糙度增益偏移"])
     links.new(aniso_out.outputs[0], g_out.inputs["各向异性"])
 
-    ng["cnc_ng_version"] = "2.5.0"
+    ng["cnc_ng_version"] = "2.5.1"
     return ng
 
 
@@ -2815,6 +2829,12 @@ def _inject_pocket_nodes(mat, obj, scene, df_image=None, kind="POCKET"):
     tan_local.location = (bx - 920, by - 740)
     tan_local[NODE_TAG_PROP] = ROLE_POCKET_TANGENT
 
+    attr_gcfg = nodes.new("ShaderNodeAttribute")
+    attr_gcfg.attribute_name = ATTR_FLAT_GROUP_CFG if is_flat else ATTR_POCKET_GROUP_CFG
+    attr_gcfg.label = f"{lbl_prefix}面组独立配置"
+    attr_gcfg.location = (bx - 920, by - 900)
+    attr_gcfg[NODE_TAG_PROP] = ROLE_POCKET_GROUP_CFG_ATTR
+
     geom = nodes.new("ShaderNodeNewGeometry")
     geom.location = (bx - 920, by + 340)
 
@@ -2828,6 +2848,7 @@ def _inject_pocket_nodes(mat, obj, scene, df_image=None, kind="POCKET"):
         (tex_df_core.outputs["Color"], "距离场核心"),
         (tex_df_core.outputs["Alpha"], "距离场核心弧长"),
         (uv_local.outputs["UV"], "局部平面坐标"),
+        (attr_gcfg.outputs["Vector"], "面组配置"),
     ]
     norm_cache = {}
     for idx, bsdf in enumerate(bsdfs):
@@ -3385,9 +3406,10 @@ def _update_planar_material_image(obj, df_image, scene, kind="POCKET"):
         tex = _find_tagged_node(nt, ROLE_POCKET_DF_IMG)
         tex_aux = _find_tagged_node(nt, ROLE_POCKET_DF_IMG_AUX)
         tex_core = _find_tagged_node(nt, ROLE_POCKET_DF_IMG_CORE)
+        attr_gcfg = _find_tagged_node(nt, ROLE_POCKET_GROUP_CFG_ATTR)
         grps = _find_all_tagged_nodes(nt, ROLE_POCKET_GROUP)
         tan = _find_tagged_node(nt, ROLE_POCKET_TANGENT)
-        has_v25_links = bool(grps) and all(
+        has_v251_links = bool(grps) and all(
             g.inputs.get("距离场辅助") is not None
             and g.inputs["距离场辅助"].is_linked
             and g.inputs.get("距离场弧长") is not None
@@ -3396,11 +3418,13 @@ def _update_planar_material_image(obj, df_image, scene, kind="POCKET"):
             and g.inputs["距离场核心"].is_linked
             and g.inputs.get("距离场核心弧长") is not None
             and g.inputs["距离场核心弧长"].is_linked
+            and g.inputs.get("面组配置") is not None
+            and g.inputs["面组配置"].is_linked
             and g.outputs.get("粗糙度增益偏移") is not None
             and g.outputs["粗糙度增益偏移"].is_linked
             for g in grps
         )
-        if tex is None or tex_aux is None or tex_core is None or not grps or tan is None or not has_v25_links:
+        if tex is None or tex_aux is None or tex_core is None or attr_gcfg is None or not grps or tan is None or not has_v251_links:
             sync_derived_material(m, obj, scene, df_image=df_image)
         else:
             if df_image is not None:
@@ -3423,13 +3447,18 @@ def update_flat_material_image(obj, df_image, scene):
 def push_object_pocket_params(obj, scene=None):
     if obj is None or obj.type != "MESH":
         return
+    sync_object_group_cfg_attribute(obj, kind="POCKET")
     for slot in obj.material_slots:
         if not is_pocket_material(slot.material):
             continue
         m = _ensure_unique_object_slot_material(obj, slot)
         nt = _ensure_material_node_tree(m)
         grps = _find_all_tagged_nodes(nt, ROLE_POCKET_GROUP)
-        if not grps or _find_tagged_node(nt, ROLE_POCKET_DF_IMG_CORE) is None:
+        if (
+            not grps
+            or _find_tagged_node(nt, ROLE_POCKET_DF_IMG_CORE) is None
+            or _find_tagged_node(nt, ROLE_POCKET_GROUP_CFG_ATTR) is None
+        ):
             sync_derived_material(m, obj, scene)
             continue
         for grp in grps:
@@ -3439,13 +3468,18 @@ def push_object_pocket_params(obj, scene=None):
 def push_object_flat_params(obj, scene=None):
     if obj is None or obj.type != "MESH":
         return
+    sync_object_group_cfg_attribute(obj, kind="FLAT")
     for slot in obj.material_slots:
         if not is_flat_material(slot.material):
             continue
         m = _ensure_unique_object_slot_material(obj, slot)
         nt = _ensure_material_node_tree(m)
         grps = _find_all_tagged_nodes(nt, ROLE_POCKET_GROUP)
-        if not grps or _find_tagged_node(nt, ROLE_POCKET_DF_IMG_CORE) is None:
+        if (
+            not grps
+            or _find_tagged_node(nt, ROLE_POCKET_DF_IMG_CORE) is None
+            or _find_tagged_node(nt, ROLE_POCKET_GROUP_CFG_ATTR) is None
+        ):
             sync_derived_material(m, obj, scene)
             continue
         for grp in grps:
