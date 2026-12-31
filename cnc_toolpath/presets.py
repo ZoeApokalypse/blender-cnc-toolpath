@@ -10,6 +10,10 @@ import bpy
 from .constants import (
     CHAMFER_MODE_MULTI,
     CHAMFER_MODE_SINGLE,
+    CONTOUR_METHOD_CAM_RADIUS,
+    CONTOUR_METHOD_CLASSIC,
+    CUTTING_ORDER_INSIDE_OUT,
+    CUTTING_ORDER_OUTSIDE_IN,
     DECORATIVE_MODE_CIRCULAR_CD,
     DECORATIVE_MODE_CLOUS_DE_PARIS,
     DECORATIVE_MODE_FAN_SCALLOP,
@@ -31,6 +35,10 @@ _PRESET_ITEMS_CACHE = []
 # Mapping between Pocket field names and Flat field names (so built-in planar presets target whichever tab is active!)
 POCKET_TO_FLAT_FIELD = {
     "pocket_mode": "flat_mode",
+    "contour_method": "flat_contour_method",
+    "corner_radius_mm": "flat_corner_radius_mm",
+    "cutting_order": "flat_cutting_order",
+    "outer_finish_passes": "flat_outer_finish_passes",
     "parallel_angle": "flat_parallel_angle",
     "spiral_offset_x": "flat_spiral_offset_x",
     "spiral_offset_y": "flat_spiral_offset_y",
@@ -48,11 +56,17 @@ POCKET_TO_FLAT_FIELD = {
     "feed_arc_strength": "flat_feed_arc_strength",
     "feed_per_tooth_mm": "flat_feed_per_tooth_mm",
     "junction_mark_strength": "flat_junction_mark_strength",
+    "roughness_gain": "flat_roughness_gain",
+    "roughness_gain_weight": "flat_roughness_gain_weight",
 }
 
 OBJECT_PRESET_FIELDS = (
-    # Pocket (18)
+    # Pocket (24)
     "pocket_mode",
+    "contour_method",
+    "corner_radius_mm",
+    "cutting_order",
+    "outer_finish_passes",
     "parallel_angle",
     "spiral_offset_x",
     "spiral_offset_y",
@@ -70,8 +84,14 @@ OBJECT_PRESET_FIELDS = (
     "feed_arc_strength",
     "feed_per_tooth_mm",
     "junction_mark_strength",
-    # Flat (18)
+    "roughness_gain",
+    "roughness_gain_weight",
+    # Flat (24)
     "flat_mode",
+    "flat_contour_method",
+    "flat_corner_radius_mm",
+    "flat_cutting_order",
+    "flat_outer_finish_passes",
     "flat_parallel_angle",
     "flat_spiral_offset_x",
     "flat_spiral_offset_y",
@@ -89,7 +109,9 @@ OBJECT_PRESET_FIELDS = (
     "flat_feed_arc_strength",
     "flat_feed_per_tooth_mm",
     "flat_junction_mark_strength",
-    # Sidewall (9)
+    "flat_roughness_gain",
+    "flat_roughness_gain_weight",
+    # Sidewall (11)
     "macro_band_width_mm",
     "facet_deflection_deg",
     "fine_flute_spacing_mm",
@@ -99,7 +121,9 @@ OBJECT_PRESET_FIELDS = (
     "stepdown_mm",
     "stepdown_strength",
     "flute_helix_deg",
-    # Fillet (9)
+    "sidewall_roughness_gain",
+    "sidewall_roughness_gain_weight",
+    # Fillet (11)
     "fillet_mode",
     "fillet_swap_uv",
     "fillet_stepover_mm",
@@ -109,7 +133,9 @@ OBJECT_PRESET_FIELDS = (
     "fillet_feed_pitch_mm",
     "fillet_normal_strength",
     "fillet_anisotropy",
-    # Chamfer (9)
+    "fillet_roughness_gain",
+    "fillet_roughness_gain_weight",
+    # Chamfer (11)
     "chamfer_mode",
     "chamfer_flip_angle",
     "chamfer_stepover_mm",
@@ -119,6 +145,8 @@ OBJECT_PRESET_FIELDS = (
     "chamfer_edge_groove",
     "chamfer_normal_strength",
     "chamfer_anisotropy",
+    "chamfer_roughness_gain",
+    "chamfer_roughness_gain_weight",
     # Decorative (14)
     "decorative_mode",
     "decorative_circular",
@@ -346,6 +374,30 @@ BUILTIN_PRESETS = [
             "stepdown_mm": 0.25,
             "stepdown_strength": 0.90,
         },
+    },
+    {
+        "id": "CAM_CONST_RADIUS_INOUT",
+        "name": "CAM Pocket (Inside-Out · Const R)",
+        "description": "Real CAM inside-out milling with constant moving-center corner radius and glossy blade-swept floors",
+        "planar": {
+            "pocket_mode": POCKET_MODE_CONTOUR,
+            "contour_method": CONTOUR_METHOD_CAM_RADIUS,
+            "corner_radius_mm": 2.20,
+            "cutting_order": CUTTING_ORDER_INSIDE_OUT,
+            "outer_finish_passes": 2,
+            "stepover_mm": 1.30,
+            "scallop_height_um": 55.0,
+            "normal_strength": 1.05,
+            "cutter_bluntness": 2.00,
+            "realism": 0.14,
+            "pocket_anisotropy": 0.64,
+            "feed_arc_strength": 0.42,
+            "feed_per_tooth_mm": 0.22,
+            "junction_mark_strength": 0.00,
+            "roughness_gain": -0.06,
+            "roughness_gain_weight": 0.70,
+        },
+        "object": {},
     },
     {
         "id": "HOROLOGY_PERLAGE",

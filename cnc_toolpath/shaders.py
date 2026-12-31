@@ -11,6 +11,7 @@ from .constants import (
     ATTR_SIDEWALL_AXIS,
     CHAMFER_MAT_SUFFIX,
     CHAMFER_MODE_INDEX,
+    CUTTING_ORDER_INDEX,
     DECORATIVE_MAT_SUFFIX,
     DECORATIVE_MODE_INDEX,
     DEFAULT_CHAMFER_ANISOTROPY,
@@ -39,8 +40,11 @@ from .constants import (
     DEFAULT_JUNCTION_MARK_STRENGTH,
     DEFAULT_MACRO_BAND_WIDTH_MM,
     DEFAULT_NORMAL_STRENGTH,
+    DEFAULT_OUTER_FINISH_PASSES,
     DEFAULT_POCKET_ANISOTROPY,
     DEFAULT_REALISM,
+    DEFAULT_ROUGHNESS_GAIN,
+    DEFAULT_ROUGHNESS_GAIN_WEIGHT,
     DEFAULT_SCALLOP_HEIGHT_UM,
     DEFAULT_SIDEWALL_REFLECT_BOOST,
     DEFAULT_SIDEWALL_STRENGTH,
@@ -85,8 +89,10 @@ from .constants import (
     ROLE_POCKET_ANISO_MAX,
     ROLE_POCKET_DF_IMG,
     ROLE_POCKET_DF_IMG_AUX,
+    ROLE_POCKET_DF_IMG_CORE,
     ROLE_POCKET_DF_UV,
     ROLE_POCKET_DF_UV_AUX,
+    ROLE_POCKET_DF_UV_CORE,
     ROLE_POCKET_GROUP,
     ROLE_POCKET_LOCAL_UV,
     ROLE_POCKET_ROUGH_ADD,
@@ -318,6 +324,75 @@ def _scallop_profile(nodes, links, phase_out, blunt_out, x0, y0):
     return h_pow.outputs[0], t_safe.outputs[0], p_frac.outputs[0]
 
 
+def _scallop_profile_asym(nodes, links, phase_out, blunt_out, center_out, x0, y0):
+    """Asymmetric shingled pass profile matching real pass-overwrite cutting order (Outside-In vs Inside-Out)."""
+    p_frac = _new_math(nodes, "FRACT", (x0, y0))
+    links.new(phase_out, p_frac.inputs[0])
+
+    # Left wing: (center - p) / center
+    c_mp = _new_math(nodes, "SUBTRACT", (x0 + 130, y0 + 60))
+    links.new(center_out, c_mp.inputs[0])
+    links.new(p_frac.outputs[0], c_mp.inputs[1])
+    t_left = _new_math(nodes, "DIVIDE", (x0 + 260, y0 + 60))
+    links.new(c_mp.outputs[0], t_left.inputs[0])
+    links.new(center_out, t_left.inputs[1])
+
+    # Right wing: (p - center) / (1 - center)
+    p_mc = _new_math(nodes, "SUBTRACT", (x0 + 130, y0 - 60))
+    links.new(p_frac.outputs[0], p_mc.inputs[0])
+    links.new(center_out, p_mc.inputs[1])
+    one_mc = _new_math(nodes, "SUBTRACT", (x0 + 130, y0 - 160), val0=1.0)
+    links.new(center_out, one_mc.inputs[1])
+    t_right = _new_math(nodes, "DIVIDE", (x0 + 260, y0 - 60))
+    links.new(p_mc.outputs[0], t_right.inputs[0])
+    links.new(one_mc.outputs[0], t_right.inputs[1])
+
+    t_max = _new_math(nodes, "MAXIMUM", (x0 + 390, y0), use_clamp=True)
+    links.new(t_left.outputs[0], t_max.inputs[0])
+    links.new(t_right.outputs[0], t_max.inputs[1])
+
+    t_safe = _new_math(nodes, "MAXIMUM", (x0 + 520, y0), val1=1e-5)
+    links.new(t_max.outputs[0], t_safe.inputs[0])
+
+    h_pow = _new_math(nodes, "POWER", (x0 + 650, y0))
+    links.new(t_safe.outputs[0], h_pow.inputs[0])
+    links.new(blunt_out, h_pow.inputs[1])
+    return h_pow.outputs[0], t_safe.outputs[0], p_frac.outputs[0]
+
+
+def _build_roughness_gain_delta(nodes, links, m_swept_out, gain_sock, weight_sock, x0, y0):
+    """Compute signed additive Roughness Gain modulated by blade-swept vs residual-cusp weight.
+
+    - weight = 0.0: uniform gain across both blade-swept floor and residual cusp ridges
+    - weight = 0.5: linear profile (1.0 on blade-swept floor -> 0.0 on cusp ridge tips)
+    - weight = 1.0: crisp S-curve bimodal separation (full gain on swept floor, 0.0 on residual cusp ridges)
+    """
+    m_cl = _new_math(nodes, "ADD", (x0, y0), use_clamp=True, val1=0.0)
+    links.new(m_swept_out, m_cl.inputs[0])
+
+    w_low = _new_math(nodes, "MULTIPLY", (x0, y0 - 140), use_clamp=True, val1=2.0)
+    links.new(weight_sock, w_low.inputs[0])
+
+    w_sub = _new_math(nodes, "SUBTRACT", (x0, y0 - 260), val1=0.5)
+    links.new(weight_sock, w_sub.inputs[0])
+    w_hi = _new_math(nodes, "MULTIPLY", (x0 + 130, y0 - 260), use_clamp=True, val1=2.0)
+    links.new(w_sub.outputs[0], w_hi.inputs[0])
+
+    mr_crisp = _new_smoothstep(nodes, (x0 + 160, y0 - 40), 0.30, 0.70, 0.0, 1.0)
+    links.new(m_cl.outputs[0], mr_crisp.inputs["Value"])
+
+    # weight 0.5 -> 1.0 sharpens linear mask into crisp blade-vs-ridge S-curve contrast!
+    m_shaped = _link_mix_float(nodes, links, w_hi.outputs[0], m_cl.outputs[0], mr_crisp.outputs["Result"], (x0 + 380, y0 - 80))
+
+    one_c = _new_math(nodes, "ADD", (x0 + 380, y0 + 80), val0=1.0, val1=0.0)
+    w_eff = _link_mix_float(nodes, links, w_low.outputs[0], one_c.outputs[0], m_shaped, (x0 + 580, y0 - 20))
+
+    delta = _new_math(nodes, "MULTIPLY", (x0 + 760, y0 - 20))
+    links.new(gain_sock, delta.inputs[0])
+    links.new(w_eff, delta.inputs[1])
+    return delta.outputs[0]
+
+
 # ---------------------------------------------------------------------------
 # Node Group 1: CNC 凹腔刀路法线 (v2.1 — True Cycloidal Arcs + Medial Coherence Mask)
 # ---------------------------------------------------------------------------
@@ -332,11 +407,14 @@ def ensure_pocket_node_group(force_rebuild=False):
             if item.item_type == "SOCKET" and item.in_out == "INPUT"
         }
         if (
-            ng.get("cnc_ng_version") == "2.3.1"
+            ng.get("cnc_ng_version") == "2.5.0"
             and "距离场辅助" in in_names
             and "距离场弧长" in in_names
-            and "进给/转速比 (毫米/齿)" in in_names
-            and "交汇接刀痕" in in_names
+            and "距离场核心" in in_names
+            and "走刀顺序" in in_names
+            and "外圈精修刀数" in in_names
+            and "粗糙度增益" in in_names
+            and "粗糙度增益权重" in in_names
         ):
             return ng
 
@@ -351,8 +429,13 @@ def ensure_pocket_node_group(force_rebuild=False):
     _add_socket(ng, "距离场像素", "INPUT", "NodeSocketColor", default=(0.0, 1.0, 0.0, 1.0))
     _add_socket(ng, "距离场辅助", "INPUT", "NodeSocketColor", default=(0.0, 1.0, 0.0, 1.0))
     _add_socket(ng, "距离场弧长", "INPUT", "NodeSocketFloat", default=0.0)
+    _add_socket(ng, "距离场核心", "INPUT", "NodeSocketColor", default=(0.0, 1.0, 0.0, 1.0))
+    _add_socket(ng, "距离场核心弧长", "INPUT", "NodeSocketFloat", default=0.0)
+    _add_socket(ng, "距离场核心转角", "INPUT", "NodeSocketFloat", default=0.0)
     _add_socket(ng, "局部平面坐标", "INPUT", "NodeSocketVector", default=(0.0, 0.0, 0.0))
     _add_socket(ng, "凹腔模式", "INPUT", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=4.0)
+    _add_socket(ng, "走刀顺序", "INPUT", "NodeSocketFloat", default=0.0, min_val=0.0, max_val=1.0)
+    _add_socket(ng, "外圈精修刀数", "INPUT", "NodeSocketFloat", default=float(DEFAULT_OUTER_FINISH_PASSES), min_val=0.0, max_val=8.0)
     _add_socket(ng, "方向角度 (度)", "INPUT", "NodeSocketFloat", default=0.0, min_val=-360.0, max_val=360.0)
     _add_socket(ng, "中心 X 偏移 (毫米)", "INPUT", "NodeSocketFloat", default=0.0, min_val=-10000.0, max_val=10000.0)
     _add_socket(ng, "中心 Y 偏移 (毫米)", "INPUT", "NodeSocketFloat", default=0.0, min_val=-10000.0, max_val=10000.0)
@@ -368,11 +451,14 @@ def ensure_pocket_node_group(force_rebuild=False):
     _add_socket(ng, "底刃进给弧纹", "INPUT", "NodeSocketFloat", default=DEFAULT_FEED_ARC_STRENGTH, min_val=0.0, max_val=1.0)
     _add_socket(ng, "进给/转速比 (毫米/齿)", "INPUT", "NodeSocketFloat", default=DEFAULT_FEED_PER_TOOTH_MM, min_val=0.02, max_val=5.0)
     _add_socket(ng, "交汇接刀痕", "INPUT", "NodeSocketFloat", default=DEFAULT_JUNCTION_MARK_STRENGTH, min_val=0.0, max_val=1.0)
+    _add_socket(ng, "粗糙度增益", "INPUT", "NodeSocketFloat", default=DEFAULT_ROUGHNESS_GAIN, min_val=-0.5, max_val=0.5)
+    _add_socket(ng, "粗糙度增益权重", "INPUT", "NodeSocketFloat", default=DEFAULT_ROUGHNESS_GAIN_WEIGHT, min_val=0.0, max_val=1.0)
 
     # Interface Outputs
     _add_socket(ng, "法线", "OUTPUT", "NodeSocketVector")
     _add_socket(ng, "切向", "OUTPUT", "NodeSocketVector")
     _add_socket(ng, "粗糙度偏移", "OUTPUT", "NodeSocketFloat")
+    _add_socket(ng, "粗糙度增益偏移", "OUTPUT", "NodeSocketFloat")
     _add_socket(ng, "各向异性", "OUTPUT", "NodeSocketFloat")
 
     nodes = ng.nodes
@@ -383,7 +469,7 @@ def ensure_pocket_node_group(force_rebuild=False):
     g_out = nodes.new("NodeGroupOutput")
     g_out.location = (2400, 0)
 
-    # ---- Separate EXR Left Half (R=d_mm, G=gx_unit, B=gy_unit) & Right Half (R=Theta, G=arc_clean, B=medial; Alpha=S0) ----
+    # ---- Separate EXR Strip 0 (Wall), Strip 1 (Aux), and Strip 2 (Regularized Core) ----
     sep_df = nodes.new("ShaderNodeSeparateColor")
     sep_df.mode = "RGB"
     sep_df.location = (-2080, 680)
@@ -394,7 +480,12 @@ def ensure_pocket_node_group(force_rebuild=False):
     sep_aux.location = (-2080, 1020)
     links.new(g_in.outputs["距离场辅助"], sep_aux.inputs["Color"])
 
-    # Normalize (G, B) defensively so tangent is always exact unit length
+    sep_core = nodes.new("ShaderNodeSeparateColor")
+    sep_core.mode = "RGB"
+    sep_core.location = (-2080, 1340)
+    links.new(g_in.outputs["距离场核心"], sep_core.inputs["Color"])
+
+    # Normalize wall inward normal (G, B)
     g2 = _new_math(nodes, "MULTIPLY", (-1880, 820))
     links.new(sep_df.outputs["Green"], g2.inputs[0])
     links.new(sep_df.outputs["Green"], g2.inputs[1])
@@ -409,20 +500,42 @@ def ensure_pocket_node_group(force_rebuild=False):
     g_len_safe = _new_math(nodes, "MAXIMUM", (-1400, 760), val1=1e-4)
     links.new(g_len.outputs[0], g_len_safe.inputs[0])
 
-    gx_u = _new_math(nodes, "DIVIDE", (-1240, 840))
-    links.new(sep_df.outputs["Green"], gx_u.inputs[0])
-    links.new(g_len_safe.outputs[0], gx_u.inputs[1])
-    gy_u = _new_math(nodes, "DIVIDE", (-1240, 700))
-    links.new(sep_df.outputs["Blue"], gy_u.inputs[0])
-    links.new(g_len_safe.outputs[0], gy_u.inputs[1])
+    gx_w = _new_math(nodes, "DIVIDE", (-1240, 840))
+    links.new(sep_df.outputs["Green"], gx_w.inputs[0])
+    links.new(g_len_safe.outputs[0], gx_w.inputs[1])
+    gy_w = _new_math(nodes, "DIVIDE", (-1240, 700))
+    links.new(sep_df.outputs["Blue"], gy_w.inputs[0])
+    links.new(g_len_safe.outputs[0], gy_w.inputs[1])
 
-    # Decoupled analytical masks from Linear-filtered EXR Right Half:
-    # 1) arc_clean_out: 0 at medial axes & loop wrap seam, 1 cleanly inside every pass
-    arc_clean_out = sep_aux.outputs["Green"]
-    # 2) medial_mask_out: 0 everywhere except converging medial-axis junctions (strictly 0 on convex corners & wrap seams!)
+    # Normalize core inward normal (G, B) & extract core coherence directly from vector length!
+    cg2 = _new_math(nodes, "MULTIPLY", (-1880, 1460))
+    links.new(sep_core.outputs["Green"], cg2.inputs[0])
+    links.new(sep_core.outputs["Green"], cg2.inputs[1])
+    cb2 = _new_math(nodes, "MULTIPLY", (-1880, 1340))
+    links.new(sep_core.outputs["Blue"], cb2.inputs[0])
+    links.new(sep_core.outputs["Blue"], cb2.inputs[1])
+    cgb2 = _new_math(nodes, "ADD", (-1720, 1400))
+    links.new(cg2.outputs[0], cgb2.inputs[0])
+    links.new(cb2.outputs[0], cgb2.inputs[1])
+    c_len = _new_math(nodes, "SQRT", (-1560, 1400))
+    links.new(cgb2.outputs[0], c_len.inputs[0])
+    c_len_safe = _new_math(nodes, "MAXIMUM", (-1400, 1400), val1=1e-4)
+    links.new(c_len.outputs[0], c_len_safe.inputs[0])
+
+    gx_c = _new_math(nodes, "DIVIDE", (-1240, 1460))
+    links.new(sep_core.outputs["Green"], gx_c.inputs[0])
+    links.new(c_len_safe.outputs[0], gx_c.inputs[1])
+    gy_c = _new_math(nodes, "DIVIDE", (-1240, 1340))
+    links.new(sep_core.outputs["Blue"], gy_c.inputs[0])
+    links.new(c_len_safe.outputs[0], gy_c.inputs[1])
+
+    mr_core_ac = _new_smoothstep(nodes, (-1400, 1220), 0.80, 0.94, 0.0, 1.0)
+    links.new(c_len.outputs[0], mr_core_ac.inputs["Value"])
+
+    # Decoupled analytical masks from Linear-filtered EXR Strip 1
+    arc_clean_wall = sep_aux.outputs["Green"]
     medial_mask_out = sep_aux.outputs["Blue"]
-    # 3) theta_out: exact Steiner cumulative turning angle + convex vertex pie-wedge angle (radians)
-    theta_out = sep_aux.outputs["Red"]
+    theta_wall = sep_aux.outputs["Red"]
 
     sep_xy = nodes.new("ShaderNodeSeparateXYZ")
     sep_xy.location = (-2080, 220)
@@ -433,6 +546,89 @@ def ensure_pocket_node_group(force_rebuild=False):
 
     blunt_safe = _new_math(nodes, "MAXIMUM", (-2080, -500), val1=0.15)
     links.new(g_in.outputs["刀具截面圆钝度"], blunt_safe.inputs[0])
+
+    # Cutting Order flags: 0 = Outside-In (由外向内), 1 = Inside-Out (由内向外)
+    is_inout = _new_math(nodes, "GREATER_THAN", (-2080, 1660), val1=0.5)
+    links.new(g_in.outputs["走刀顺序"], is_inout.inputs[0])
+    has_outer_fin = _new_math(nodes, "GREATER_THAN", (-2080, 1540), val1=0.5)
+    links.new(g_in.outputs["外圈精修刀数"], has_outer_fin.inputs[0])
+    inout_core_en = _new_math(nodes, "MULTIPLY", (-1880, 1620))
+    links.new(is_inout.outputs[0], inout_core_en.inputs[0])
+    links.new(has_outer_fin.outputs[0], inout_core_en.inputs[1])
+
+    outer_cnt_pos = _new_math(nodes, "MAXIMUM", (-1880, 1740), val1=0.0)
+    links.new(g_in.outputs["外圈精修刀数"], outer_cnt_pos.inputs[0])
+    w_outer_mm = _new_math(nodes, "MULTIPLY", (-1700, 1700))
+    links.new(outer_cnt_pos.outputs[0], w_outer_mm.inputs[0])
+    links.new(safe_step.outputs[0], w_outer_mm.inputs[1])
+
+    # Exact outer-finish overwrite mask: d_wall < outer_finish_passes * stepover!
+    in_outer_zone = _new_math(nodes, "LESS_THAN", (-1520, 1700))
+    links.new(sep_df.outputs["Red"], in_outer_zone.inputs[0])
+    links.new(w_outer_mm.outputs[0], in_outer_zone.inputs[1])
+    not_outer_zone = _new_math(nodes, "SUBTRACT", (-1360, 1700), val0=1.0)
+    links.new(in_outer_zone.outputs[0], not_outer_zone.inputs[1])
+    use_core = _new_math(nodes, "MULTIPLY", (-1200, 1660))
+    links.new(inout_core_en.outputs[0], use_core.inputs[0])
+    links.new(not_outer_zone.outputs[0], use_core.inputs[1])
+
+    # Overwrite seam guard & crisp physical cut lip strictly where wall diverges from regularized core!
+    dw_sub_wo = _new_math(nodes, "SUBTRACT", (-1520, 1860))
+    links.new(sep_df.outputs["Red"], dw_sub_wo.inputs[0])
+    links.new(w_outer_mm.outputs[0], dw_sub_wo.inputs[1])
+    dw_seam_abs = _new_math(nodes, "ABSOLUTE", (-1360, 1860))
+    links.new(dw_sub_wo.outputs[0], dw_seam_abs.inputs[0])
+    dw_seam_norm = _new_math(nodes, "DIVIDE", (-1200, 1860))
+    links.new(dw_seam_abs.outputs[0], dw_seam_norm.inputs[0])
+    links.new(safe_step.outputs[0], dw_seam_norm.inputs[1])
+
+    mr_seam_taper = _new_smoothstep(nodes, (-1040, 1860), 0.02, 0.10, 0.0, 1.0)
+    links.new(dw_seam_norm.outputs[0], mr_seam_taper.inputs["Value"])
+    one_seam = _new_math(nodes, "ADD", (-1040, 1720), val0=1.0, val1=0.0)
+    seam_arc_gate = _link_mix_float(nodes, links, inout_core_en.outputs[0], one_seam.outputs[0], mr_seam_taper.outputs["Result"], (-860, 1820))
+
+    # Measure core-vs-wall divergence so lip ONLY appears where outer contour slices across core passes!
+    dw_dc = _new_math(nodes, "SUBTRACT", (-1520, 2020))
+    links.new(sep_df.outputs["Red"], dw_dc.inputs[0])
+    links.new(sep_core.outputs["Red"], dw_dc.inputs[1])
+    dw_dc_abs = _new_math(nodes, "ABSOLUTE", (-1360, 2020))
+    links.new(dw_dc.outputs[0], dw_dc_abs.inputs[0])
+    step_div_ref = _new_math(nodes, "MULTIPLY", (-1360, 2140), val1=0.35)
+    links.new(safe_step.outputs[0], step_div_ref.inputs[0])
+    core_div_d = _new_math(nodes, "DIVIDE", (-1200, 2060), use_clamp=True)
+    links.new(dw_dc_abs.outputs[0], core_div_d.inputs[0])
+    links.new(step_div_ref.outputs[0], core_div_d.inputs[1])
+
+    dgx = _new_math(nodes, "SUBTRACT", (-1040, 2060))
+    links.new(gx_w.outputs[0], dgx.inputs[0])
+    links.new(gx_c.outputs[0], dgx.inputs[1])
+    dgx_a = _new_math(nodes, "ABSOLUTE", (-900, 2060))
+    links.new(dgx.outputs[0], dgx_a.inputs[0])
+    dgy = _new_math(nodes, "SUBTRACT", (-1040, 2180))
+    links.new(gy_w.outputs[0], dgy.inputs[0])
+    links.new(gy_c.outputs[0], dgy.inputs[1])
+    dgy_a = _new_math(nodes, "ABSOLUTE", (-900, 2180))
+    links.new(dgy.outputs[0], dgy_a.inputs[0])
+    dg_sum = _new_math(nodes, "ADD", (-760, 2120))
+    links.new(dgx_a.outputs[0], dg_sum.inputs[0])
+    links.new(dgy_a.outputs[0], dg_sum.inputs[1])
+    core_div = _new_math(nodes, "ADD", (-600, 2080), use_clamp=True)
+    links.new(core_div_d.outputs[0], core_div.inputs[0])
+    links.new(dg_sum.outputs[0], core_div.inputs[1])
+
+    mr_lip_zone = _new_smoothstep(nodes, (-1040, 1980), 0.0, 0.09, 1.0, 0.0)
+    links.new(dw_seam_norm.outputs[0], mr_lip_zone.inputs["Value"])
+    lip_m1 = _new_math(nodes, "MULTIPLY", (-600, 1940))
+    links.new(mr_lip_zone.outputs["Result"], lip_m1.inputs[0])
+    links.new(in_outer_zone.outputs[0], lip_m1.inputs[1])
+    lip_m2 = _new_math(nodes, "MULTIPLY", (-440, 1940))
+    links.new(lip_m1.outputs[0], lip_m2.inputs[0])
+    links.new(inout_core_en.outputs[0], lip_m2.inputs[1])
+    lip_m3 = _new_math(nodes, "MULTIPLY", (-280, 1980))
+    links.new(lip_m2.outputs[0], lip_m3.inputs[0])
+    links.new(core_div.outputs[0], lip_m3.inputs[1])
+    seam_lip_h = _new_math(nodes, "MULTIPLY", (-120, 1980), val1=0.32)
+    links.new(lip_m3.outputs[0], seam_lip_h.inputs[0])
 
     # Mode selection flags
     is_ge1 = _new_math(nodes, "GREATER_THAN", (-1760, 1460), val1=0.5)
@@ -462,14 +658,22 @@ def ensure_pocket_node_group(force_rebuild=False):
     links.new(is_ge1.outputs[0], is_parallel.inputs[0])
     links.new(not_ge2.outputs[0], is_parallel.inputs[1])
 
-    # ---- Mode 0: Contour Offset (沿边轮廓) ----
-    coord_0 = _new_math(nodes, "MAXIMUM", (-1760, 480), val1=0.0)
-    links.new(sep_df.outputs["Red"], coord_0.inputs[0])
+    # ---- Mode 0: Contour Offset (Wall vs Inside-Out Regularized Core!) ----
+    coord_0_eff = _link_mix_float(nodes, links, use_core.outputs[0], sep_df.outputs["Red"], sep_core.outputs["Red"], (-1760, 480))
+    gx_u = _link_mix_float(nodes, links, use_core.outputs[0], gx_w.outputs[0], gx_c.outputs[0], (-1040, 820))
+    gy_u = _link_mix_float(nodes, links, use_core.outputs[0], gy_w.outputs[0], gy_c.outputs[0], (-1040, 700))
+    s0_eff = _link_mix_float(nodes, links, use_core.outputs[0], g_in.outputs["距离场弧长"], g_in.outputs["距离场核心弧长"], (-880, 560))
+    theta_out = _link_mix_float(nodes, links, use_core.outputs[0], theta_wall, g_in.outputs["距离场核心转角"], (-880, 440))
+    arc_clean_0 = _link_mix_float(nodes, links, use_core.outputs[0], arc_clean_wall, mr_core_ac.outputs["Result"], (-880, 1080))
+    arc_clean_out_n = _new_math(nodes, "MULTIPLY", (-700, 1080))
+    links.new(arc_clean_0, arc_clean_out_n.inputs[0])
+    links.new(seam_arc_gate, arc_clean_out_n.inputs[1])
+    arc_clean_out = arc_clean_out_n.outputs[0]
 
     # Exact contour 2D tangent: (-gy_u, gx_u)
-    tu_0 = _new_math(nodes, "MULTIPLY", (-1040, 880), val1=-1.0)
-    links.new(gy_u.outputs[0], tu_0.inputs[0])
-    tv_0 = gx_u.outputs[0]
+    tu_0 = _new_math(nodes, "MULTIPLY", (-880, 880), val1=-1.0)
+    links.new(gy_u, tu_0.inputs[0])
+    tv_0 = gx_u
 
     # ---- Rotated Linear Frame (Parallel, Face Mill, Trochoidal) ----
     rad = _new_math(nodes, "RADIANS", (-1760, 160))
@@ -559,7 +763,7 @@ def ensure_pocket_node_group(force_rebuild=False):
     links.new(noise_fine.outputs["Fac"], fine_signed.inputs[0])
 
     # ---- Branch A: Modes 0, 1, 2 (Contour / Parallel / Spiral) ----
-    c01 = _link_mix_float(nodes, links, is_ge1.outputs[0], coord_0.outputs[0], s_lin.outputs[0], (-720, 260))
+    c01 = _link_mix_float(nodes, links, is_ge1.outputs[0], coord_0_eff, s_lin.outputs[0], (-720, 260))
     c012 = _link_mix_float(nodes, links, is_ge2.outputs[0], c01, coord_2.outputs[0], (-540, 200))
 
     u_mod = _new_math(nodes, "DIVIDE", (-340, 200))
@@ -569,18 +773,19 @@ def ensure_pocket_node_group(force_rebuild=False):
     pass_id_a = _new_math(nodes, "FLOOR", (-160, 40))
     links.new(u_mod.outputs[0], pass_id_a.inputs[0])
 
-    # Exact Steiner parallel-offset physical arc-length along pass centerline d_pass = (pass_id + 0.5) * stepover:
-    # along_0 = S0 + d_pass * Theta  ->  unit tangential speed (1.0) AND zero radial shear (d/dd == 0) everywhere!
+    # Exact Steiner parallel-offset physical arc-length along pass centerline d_pass = max((pass_id + 0.5) * stepover, 0.1*step)
     pid_mid = _new_math(nodes, "ADD", (-520, -20), val1=0.5)
     links.new(pass_id_a.outputs[0], pid_mid.inputs[0])
-    d_pass_mm = _new_math(nodes, "MULTIPLY", (-360, -20))
-    links.new(pid_mid.outputs[0], d_pass_mm.inputs[0])
-    links.new(safe_step.outputs[0], d_pass_mm.inputs[1])
+    d_pass_raw = _new_math(nodes, "MULTIPLY", (-360, -20))
+    links.new(pid_mid.outputs[0], d_pass_raw.inputs[0])
+    links.new(safe_step.outputs[0], d_pass_raw.inputs[1])
+    d_pass_mm = _new_math(nodes, "MAXIMUM", (-280, -20), val1=0.05)
+    links.new(d_pass_raw.outputs[0], d_pass_mm.inputs[0])
     d_theta_mm = _new_math(nodes, "MULTIPLY", (-200, -40))
     links.new(d_pass_mm.outputs[0], d_theta_mm.inputs[0])
     links.new(theta_out, d_theta_mm.inputs[1])
     along_0_steiner = _new_math(nodes, "ADD", (-40, -40))
-    links.new(g_in.outputs["距离场弧长"], along_0_steiner.inputs[0])
+    links.new(s0_eff, along_0_steiner.inputs[0])
     links.new(d_theta_mm.outputs[0], along_0_steiner.inputs[1])
 
     # Exact continuous unwrapped spiral arc-length (ZERO ±pi branch-cut seam, ZERO radial shear!):
@@ -626,19 +831,22 @@ def ensure_pocket_node_group(force_rebuild=False):
     parity_a = _new_math(nodes, "SUBTRACT", (400, -140), val1=1.0)
     links.new(pa_2.outputs[0], parity_a.inputs[0])
 
-    # Main lane scallop profile: h_sc_a, t_a = |2p-1|, p_a = fract(u_mod)
-    h_sc_a, t_a, p_a = _scallop_profile(nodes, links, u_mod.outputs[0], blunt_safe.outputs[0], -160, 240)
+    # Asymmetric shingled lane scallop profile reflecting true pass-overwrite cutting order:
+    # Outside-In (is_inout=0): trough at 0.40 (later inner pass clips p->1); Inside-Out (is_inout=1): trough at 0.60 (later outer pass clips p->0)!
+    c_outin = _new_math(nodes, "ADD", (-320, 360), val0=0.40, val1=0.0)
+    c_inout = _new_math(nodes, "ADD", (-320, 440), val0=0.60, val1=0.0)
+    c_sh_out = _link_mix_float(nodes, links, is_inout.outputs[0], c_outin.outputs[0], c_inout.outputs[0], (-160, 400))
+    h_sc_a, t_a, p_a = _scallop_profile_asym(nodes, links, u_mod.outputs[0], blunt_safe.outputs[0], c_sh_out, -160, 240)
 
     # =========================================================================
-    # TRUE NON-CIRCULAR CYCLOIDAL BOTTOM-CUTTER FEED ARCS (matching user sketch!)
-    # Kinematics of a spinning endmill (radius R = 0.85 * stepover) advancing at
-    # feed-per-tooth f_z (= Feed / (RPM * Z)):
-    #   s_loc = (p - 0.5) * w,  q = s_loc / R in [-0.59, +0.59]
-    #   delta_a_cycloid = R * sqrt(1 - q^2) + (2.5 * f_z / (2*pi)) * arcsin(q)
-    #   a_cyc = a_path - dir_sign * delta_a_cycloid
+    # TRUE NON-CIRCULAR CYCLOIDAL BOTTOM-CUTTER FEED ARCS (with Inside-Out / Outside-In overwrite asymmetry!)
     # =========================================================================
-    p_centered = _new_math(nodes, "SUBTRACT", (60, -340), val1=0.5)
+    cyc_c_out = _new_math(nodes, "ADD", (-120, -400), val0=0.36, val1=0.0)
+    cyc_c_in = _new_math(nodes, "ADD", (-120, -480), val0=0.64, val1=0.0)
+    p_cyc_ctr = _link_mix_float(nodes, links, is_inout.outputs[0], cyc_c_out.outputs[0], cyc_c_in.outputs[0], (-20, -420))
+    p_centered = _new_math(nodes, "SUBTRACT", (60, -340))
     links.new(p_a, p_centered.inputs[0])
+    links.new(p_cyc_ctr, p_centered.inputs[1])
     s_loc_a = _new_math(nodes, "MULTIPLY", (200, -340))
     links.new(p_centered.outputs[0], s_loc_a.inputs[0])
     links.new(safe_step.outputs[0], s_loc_a.inputs[1])
@@ -690,9 +898,11 @@ def ensure_pocket_node_group(force_rebuild=False):
     links.new(term_circle.outputs[0], delta_a_cyc.inputs[0])
     links.new(term_skew.outputs[0], delta_a_cyc.inputs[1])
 
-    # Zigzag direction flip ONLY on parallel mode (Mode 1); constant climb direction on contour (Mode 0)
+    # Zigzag direction flip on parallel mode (Mode 1); climb-milling direction flips with Cutting Order on Contour/Spiral!
     one_const = _new_math(nodes, "ADD", (400, -240), val0=1.0, val1=0.0)
-    dir_sign_cyc = _link_mix_float(nodes, links, is_parallel.outputs[0], one_const.outputs[0], parity_a.outputs[0], (1400, -240))
+    neg_one_const = _new_math(nodes, "ADD", (400, -320), val0=-1.0, val1=0.0)
+    order_dir = _link_mix_float(nodes, links, is_inout.outputs[0], one_const.outputs[0], neg_one_const.outputs[0], (1240, -240))
+    dir_sign_cyc = _link_mix_float(nodes, links, is_parallel.outputs[0], order_dir, parity_a.outputs[0], (1400, -240))
     delta_a_signed = _new_math(nodes, "MULTIPLY", (1540, -340))
     links.new(delta_a_cyc.outputs[0], delta_a_signed.inputs[0])
     links.new(dir_sign_cyc, delta_a_signed.inputs[1])
@@ -792,12 +1002,20 @@ def ensure_pocket_node_group(force_rebuild=False):
     links.new(jm_str.outputs[0], jm_h.inputs[0])
     links.new(jm_profile.outputs[0], jm_h.inputs[1])
 
+    # Add crisp outer-overwrites-core lip strictly in Contour Inside-Out mode
+    lip_contour = _new_math(nodes, "MULTIPLY", (900, 420))
+    links.new(seam_lip_h.outputs[0], lip_contour.inputs[0])
+    links.new(is_contour.outputs[0], lip_contour.inputs[1])
+
     h_a1 = _new_math(nodes, "ADD", (1020, 300))
     links.new(h_sc_a, h_a1.inputs[0])
     links.new(h_cyc_final.outputs[0], h_a1.inputs[1])
-    h_branch_a = _new_math(nodes, "ADD", (1180, 300))
-    links.new(h_a1.outputs[0], h_branch_a.inputs[0])
-    links.new(jm_h.outputs[0], h_branch_a.inputs[1])
+    h_a2 = _new_math(nodes, "ADD", (1120, 300))
+    links.new(h_a1.outputs[0], h_a2.inputs[0])
+    links.new(jm_h.outputs[0], h_a2.inputs[1])
+    h_branch_a = _new_math(nodes, "ADD", (1220, 300))
+    links.new(h_a2.outputs[0], h_branch_a.inputs[0])
+    links.new(lip_contour.outputs[0], h_branch_a.inputs[1])
 
     # ---- Branch B: Modes 3 (面铣飞刀 Face Mill) & 4 (摆线开粗 Trochoidal) ----
     safe_diam = _new_math(nodes, "MAXIMUM", (-1760, -1340), val1=0.5)
@@ -1209,15 +1427,67 @@ def ensure_pocket_node_group(force_rebuild=False):
     links.new(r_s1.outputs[0], r_offset.inputs[0])
     links.new(r_jm.outputs[0], r_offset.inputs[1])
 
+    # ---- Explicit Blade-Swept vs Residual-Cusp Roughness Gain (acts on BOTH main toolpaths AND feed arcs!) ----
+    # Branch A swept mask: m_main_a * (1 - f_feed_a * h_cyc_p)
+    m_main_a = _new_math(nodes, "SUBTRACT", (1340, -960), use_clamp=True, val0=1.0)
+    links.new(h_sc_a, m_main_a.inputs[1])
+    f_feed_a = _new_math(nodes, "MULTIPLY", (1340, -1080), use_clamp=True)
+    links.new(arc_eff_str.outputs[0], f_feed_a.inputs[0])
+    links.new(arc_vis_taper.outputs[0], f_feed_a.inputs[1])
+    fh_a = _new_math(nodes, "MULTIPLY", (1480, -1080), use_clamp=True)
+    links.new(f_feed_a.outputs[0], fh_a.inputs[0])
+    links.new(h_cyc_p, fh_a.inputs[1])
+    mf_a = _new_math(nodes, "SUBTRACT", (1620, -1080), use_clamp=True, val0=1.0)
+    links.new(fh_a.outputs[0], mf_a.inputs[1])
+    m_swept_a = _new_math(nodes, "MULTIPLY", (1760, -1000), use_clamp=True)
+    links.new(m_main_a.outputs[0], m_swept_a.inputs[0])
+    links.new(mf_a.outputs[0], m_swept_a.inputs[1])
+
+    # Branch B swept mask (Face Mill + Trochoidal): (1 - max(h_lead, h_trail_active)) * (1 - f_feed_b * h_cyc_bp)
+    not_ge4 = _new_math(nodes, "SUBTRACT", (1340, -1220), val0=1.0)
+    links.new(is_ge4.outputs[0], not_ge4.inputs[1])
+    tr_act_w = _new_math(nodes, "MULTIPLY", (1480, -1220), use_clamp=True)
+    links.new(g_in.outputs["后刀面交叉"], tr_act_w.inputs[0])
+    links.new(not_ge4.outputs[0], tr_act_w.inputs[1])
+    h_tr_rg = _new_math(nodes, "MULTIPLY", (1620, -1220))
+    links.new(h_trail, h_tr_rg.inputs[0])
+    links.new(tr_act_w.outputs[0], h_tr_rg.inputs[1])
+    h_b_ridge = _new_math(nodes, "MAXIMUM", (1760, -1220), use_clamp=True)
+    links.new(h_lead, h_b_ridge.inputs[0])
+    links.new(h_tr_rg.outputs[0], h_b_ridge.inputs[1])
+    m_main_b = _new_math(nodes, "SUBTRACT", (1900, -1220), use_clamp=True, val0=1.0)
+    links.new(h_b_ridge.outputs[0], m_main_b.inputs[1])
+
+    fb_1 = _new_math(nodes, "MULTIPLY", (1620, -1340), use_clamp=True)
+    links.new(arc_eff_str.outputs[0], fb_1.inputs[0])
+    links.new(taper_b_all.outputs[0], fb_1.inputs[1])
+    f_feed_b = _new_math(nodes, "MULTIPLY", (1760, -1340), use_clamp=True)
+    links.new(fb_1.outputs[0], f_feed_b.inputs[0])
+    links.new(mode_b_gain, f_feed_b.inputs[1])
+    fh_b = _new_math(nodes, "MULTIPLY", (1900, -1340), use_clamp=True)
+    links.new(f_feed_b.outputs[0], fh_b.inputs[0])
+    links.new(h_cyc_bp, fh_b.inputs[1])
+    mf_b = _new_math(nodes, "SUBTRACT", (2040, -1340), use_clamp=True, val0=1.0)
+    links.new(fh_b.outputs[0], mf_b.inputs[1])
+    m_swept_b = _new_math(nodes, "MULTIPLY", (2180, -1260), use_clamp=True)
+    links.new(m_main_b.outputs[0], m_swept_b.inputs[0])
+    links.new(mf_b.outputs[0], m_swept_b.inputs[1])
+
+    m_swept_all = _link_mix_float(nodes, links, is_ge3.outputs[0], m_swept_a.outputs[0], m_swept_b.outputs[0], (2320, -1080))
+    r_gain_delta = _build_roughness_gain_delta(
+        nodes, links, m_swept_all, g_in.outputs["粗糙度增益"], g_in.outputs["粗糙度增益权重"], 2480, -1080
+    )
+
     aniso_out = _new_math(nodes, "MINIMUM", (2220, -880), use_clamp=True, val1=0.95)
     links.new(g_in.outputs["刀纹各向异性"], aniso_out.inputs[0])
 
     links.new(bump.outputs["Normal"], g_out.inputs["法线"])
     links.new(t_final.outputs["Vector"], g_out.inputs["切向"])
     links.new(r_offset.outputs[0], g_out.inputs["粗糙度偏移"])
+    links.new(r_gain_delta, g_out.inputs["粗糙度增益偏移"])
     links.new(aniso_out.outputs[0], g_out.inputs["各向异性"])
 
-    ng["cnc_ng_version"] = "2.3.1"
+    ng["cnc_ng_version"] = "2.5.0"
     return ng
 
 
@@ -1239,11 +1509,13 @@ def ensure_sidewall_node_group(force_rebuild=False):
             if item.item_type == "SOCKET" and item.in_out == "OUTPUT"
         }
         if (
-            ng.get("cnc_ng_version") == "2.3.1"
+            ng.get("cnc_ng_version") == "2.5.0"
             and "层切步距 (毫米)" in in_names
             and "刀刃螺旋角 (度)" in in_names
             and "刀轴切线" in in_names
+            and "粗糙度增益" in in_names
             and "切向" in out_names
+            and "粗糙度增益偏移" in out_names
         ):
             return ng
 
@@ -1264,10 +1536,13 @@ def ensure_sidewall_node_group(force_rebuild=False):
     _add_socket(ng, "层切步距 (毫米)", "INPUT", "NodeSocketFloat", default=DEFAULT_STEPDOWN_MM, min_val=0.05, max_val=100.0)
     _add_socket(ng, "层切痕强度", "INPUT", "NodeSocketFloat", default=DEFAULT_STEPDOWN_STRENGTH, min_val=0.0, max_val=3.0)
     _add_socket(ng, "刀刃螺旋角 (度)", "INPUT", "NodeSocketFloat", default=DEFAULT_FLUTE_HELIX_DEG, min_val=-45.0, max_val=45.0)
+    _add_socket(ng, "粗糙度增益", "INPUT", "NodeSocketFloat", default=DEFAULT_ROUGHNESS_GAIN, min_val=-0.5, max_val=0.5)
+    _add_socket(ng, "粗糙度增益权重", "INPUT", "NodeSocketFloat", default=DEFAULT_ROUGHNESS_GAIN_WEIGHT, min_val=0.0, max_val=1.0)
 
     _add_socket(ng, "法线", "OUTPUT", "NodeSocketVector")
     _add_socket(ng, "切向", "OUTPUT", "NodeSocketVector")
     _add_socket(ng, "粗糙度偏移", "OUTPUT", "NodeSocketFloat")
+    _add_socket(ng, "粗糙度增益偏移", "OUTPUT", "NodeSocketFloat")
     _add_socket(ng, "各向异性", "OUTPUT", "NodeSocketFloat")
 
     nodes = ng.nodes
@@ -1577,6 +1852,21 @@ def ensure_sidewall_node_group(force_rebuild=False):
     links.new(r_sum2.outputs[0], r_total.inputs[0])
     links.new(z_r_delta.outputs[0], r_total.inputs[1])
 
+    # Blade-swept vs flute/Z-step cusp Roughness Gain on sidewalls
+    m_sw_fl = _new_math(nodes, "SUBTRACT", (860, -1380), use_clamp=True, val0=1.0)
+    links.new(h_flute_base, m_sw_fl.inputs[1])
+    z_act_c = _new_math(nodes, "MULTIPLY", (860, -1500), use_clamp=True)
+    links.new(sd_str_clamp.outputs[0], z_act_c.inputs[0])
+    links.new(h_z_cusp, z_act_c.inputs[1])
+    m_sw_z = _new_math(nodes, "SUBTRACT", (1000, -1500), use_clamp=True, val0=1.0)
+    links.new(z_act_c.outputs[0], m_sw_z.inputs[1])
+    m_sw_all = _new_math(nodes, "MULTIPLY", (1140, -1440), use_clamp=True)
+    links.new(m_sw_fl.outputs[0], m_sw_all.inputs[0])
+    links.new(m_sw_z.outputs[0], m_sw_all.inputs[1])
+    sw_r_gain = _build_roughness_gain_delta(
+        nodes, links, m_sw_all.outputs[0], g_in.outputs["粗糙度增益"], g_in.outputs["粗糙度增益权重"], 1280, -1440
+    )
+
     aniso_raw = _new_math(nodes, "MULTIPLY", (960, -880), val1=0.85)
     links.new(g_in.outputs["竖纹反光强化"], aniso_raw.inputs[0])
     aniso_pole = _new_math(nodes, "MULTIPLY", (1100, -880))
@@ -1588,9 +1878,10 @@ def ensure_sidewall_node_group(force_rebuild=False):
     links.new(bump_sd.outputs["Normal"], g_out.inputs["法线"])
     links.new(t_ortho.outputs["Vector"], g_out.inputs["切向"])
     links.new(r_total.outputs[0], g_out.inputs["粗糙度偏移"])
+    links.new(sw_r_gain, g_out.inputs["粗糙度增益偏移"])
     links.new(aniso_cap.outputs[0], g_out.inputs["各向异性"])
 
-    ng["cnc_ng_version"] = "2.3.1"
+    ng["cnc_ng_version"] = "2.5.0"
     return ng
 
 
@@ -1607,7 +1898,7 @@ def ensure_fillet_node_group(force_rebuild=False):
             for item in ng.interface.items_tree
             if item.item_type == "SOCKET" and item.in_out == "INPUT"
         }
-        if ng.get("cnc_ng_version") == "2.3.1" and "圆角步距 (毫米)" in in_names and "球刀峰高 (微米)" in in_names and "圆角切线" in in_names:
+        if ng.get("cnc_ng_version") == "2.5.0" and "圆角步距 (毫米)" in in_names and "球刀峰高 (微米)" in in_names and "圆角切线" in in_names and "粗糙度增益" in in_names:
             return ng
 
     if ng is None:
@@ -1627,10 +1918,13 @@ def ensure_fillet_node_group(force_rebuild=False):
     _add_socket(ng, "进给/转速比 (毫米/齿)", "INPUT", "NodeSocketFloat", default=DEFAULT_FILLET_FEED_PITCH_MM, min_val=0.02, max_val=5.0)
     _add_socket(ng, "法线强度", "INPUT", "NodeSocketFloat", default=DEFAULT_FILLET_NORMAL_STRENGTH, min_val=0.0, max_val=10.0)
     _add_socket(ng, "各向异性", "INPUT", "NodeSocketFloat", default=DEFAULT_FILLET_ANISOTROPY, min_val=0.0, max_val=0.95)
+    _add_socket(ng, "粗糙度增益", "INPUT", "NodeSocketFloat", default=DEFAULT_ROUGHNESS_GAIN, min_val=-0.5, max_val=0.5)
+    _add_socket(ng, "粗糙度增益权重", "INPUT", "NodeSocketFloat", default=DEFAULT_ROUGHNESS_GAIN_WEIGHT, min_val=0.0, max_val=1.0)
 
     _add_socket(ng, "法线", "OUTPUT", "NodeSocketVector")
     _add_socket(ng, "切向", "OUTPUT", "NodeSocketVector")
     _add_socket(ng, "粗糙度偏移", "OUTPUT", "NodeSocketFloat")
+    _add_socket(ng, "粗糙度增益偏移", "OUTPUT", "NodeSocketFloat")
     _add_socket(ng, "各向异性", "OUTPUT", "NodeSocketFloat")
 
     nodes = ng.nodes
@@ -1851,15 +2145,37 @@ def ensure_fillet_node_group(force_rebuild=False):
     links.new(fg_signed.outputs[0], r_form.inputs[0])
     r_off = _link_mix_float(nodes, links, is_form.outputs[0], r_pass.outputs[0], r_form.outputs[0], (1380, -180))
 
+    # Blade-swept vs ball-nose scallop & feed-mark Roughness Gain on fillets
+    m_f_main = _new_math(nodes, "SUBTRACT", (940, -640), use_clamp=True, val0=1.0)
+    links.new(h_scallop, m_f_main.inputs[1])
+    f_ff = _new_math(nodes, "MULTIPLY", (940, -760), use_clamp=True)
+    links.new(g_in.outputs["进给微纹强度"], f_ff.inputs[0])
+    links.new(taper_bn.outputs[0], f_ff.inputs[1])
+    ff_h = _new_math(nodes, "MULTIPLY", (1080, -760), use_clamp=True)
+    links.new(f_ff.outputs[0], ff_h.inputs[0])
+    links.new(h_bn_fp, ff_h.inputs[1])
+    m_f_feed = _new_math(nodes, "SUBTRACT", (1220, -760), use_clamp=True, val0=1.0)
+    links.new(ff_h.outputs[0], m_f_feed.inputs[1])
+    m_f_m0 = _new_math(nodes, "MULTIPLY", (1360, -680), use_clamp=True)
+    links.new(m_f_main.outputs[0], m_f_m0.inputs[0])
+    links.new(m_f_feed.outputs[0], m_f_m0.inputs[1])
+    m_f_m1 = _new_math(nodes, "SUBTRACT", (1220, -900), use_clamp=True, val0=1.0)
+    links.new(h_form_fl, m_f_m1.inputs[1])
+    m_f_all = _link_mix_float(nodes, links, is_form.outputs[0], m_f_m0.outputs[0], m_f_m1.outputs[0], (1500, -760))
+    fl_r_gain = _build_roughness_gain_delta(
+        nodes, links, m_f_all, g_in.outputs["粗糙度增益"], g_in.outputs["粗糙度增益权重"], 1660, -760
+    )
+
     aniso_out = _new_math(nodes, "MINIMUM", (1480, -380), use_clamp=True, val1=0.95)
     links.new(g_in.outputs["各向异性"], aniso_out.inputs[0])
 
     links.new(bump.outputs["Normal"], g_out.inputs["法线"])
     links.new(t_out.outputs["Vector"], g_out.inputs["切向"])
     links.new(r_off, g_out.inputs["粗糙度偏移"])
+    links.new(fl_r_gain, g_out.inputs["粗糙度增益偏移"])
     links.new(aniso_out.outputs[0], g_out.inputs["各向异性"])
 
-    ng["cnc_ng_version"] = "2.3.1"
+    ng["cnc_ng_version"] = "2.5.0"
     return ng
 
 
@@ -1876,7 +2192,7 @@ def ensure_chamfer_node_group(force_rebuild=False):
             for item in ng.interface.items_tree
             if item.item_type == "SOCKET" and item.in_out == "INPUT"
         }
-        if ng.get("cnc_ng_version") == "2.3.1" and "每齿斜纹间距 (毫米)" in in_names and "刃纹螺旋角 (度)" in in_names and "倒角切线" in in_names:
+        if ng.get("cnc_ng_version") == "2.5.0" and "每齿斜纹间距 (毫米)" in in_names and "刃纹螺旋角 (度)" in in_names and "倒角切线" in in_names and "粗糙度增益" in in_names:
             return ng
 
     if ng is None:
@@ -1896,10 +2212,13 @@ def ensure_chamfer_node_group(force_rebuild=False):
     _add_socket(ng, "纵向刃纹强度", "INPUT", "NodeSocketFloat", default=DEFAULT_CHAMFER_EDGE_GROOVE, min_val=0.0, max_val=1.0)
     _add_socket(ng, "法线强度", "INPUT", "NodeSocketFloat", default=DEFAULT_CHAMFER_NORMAL_STRENGTH, min_val=0.0, max_val=10.0)
     _add_socket(ng, "各向异性", "INPUT", "NodeSocketFloat", default=DEFAULT_CHAMFER_ANISOTROPY, min_val=0.0, max_val=0.95)
+    _add_socket(ng, "粗糙度增益", "INPUT", "NodeSocketFloat", default=DEFAULT_ROUGHNESS_GAIN, min_val=-0.5, max_val=0.5)
+    _add_socket(ng, "粗糙度增益权重", "INPUT", "NodeSocketFloat", default=DEFAULT_ROUGHNESS_GAIN_WEIGHT, min_val=0.0, max_val=1.0)
 
     _add_socket(ng, "法线", "OUTPUT", "NodeSocketVector")
     _add_socket(ng, "切向", "OUTPUT", "NodeSocketVector")
     _add_socket(ng, "粗糙度偏移", "OUTPUT", "NodeSocketFloat")
+    _add_socket(ng, "粗糙度增益偏移", "OUTPUT", "NodeSocketFloat")
     _add_socket(ng, "各向异性", "OUTPUT", "NodeSocketFloat")
 
     nodes = ng.nodes
@@ -2065,15 +2384,31 @@ def ensure_chamfer_node_group(force_rebuild=False):
     links.new(r_eg.outputs[0], r_off.inputs[0])
     links.new(r_cp_m.outputs[0], r_off.inputs[1])
 
+    # Blade-swept vs helical flute & multi-pass step cusp Roughness Gain on chamfers
+    m_ch_fl = _new_math(nodes, "SUBTRACT", (860, -760), use_clamp=True, val0=1.0)
+    links.new(h_fl_base, m_ch_fl.inputs[1])
+    ch_mp_h = _new_math(nodes, "MULTIPLY", (860, -880), use_clamp=True)
+    links.new(is_multi.outputs[0], ch_mp_h.inputs[0])
+    links.new(h_cp_base, ch_mp_h.inputs[1])
+    m_ch_mp = _new_math(nodes, "SUBTRACT", (1000, -880), use_clamp=True, val0=1.0)
+    links.new(ch_mp_h.outputs[0], m_ch_mp.inputs[1])
+    m_ch_all = _new_math(nodes, "MULTIPLY", (1140, -820), use_clamp=True)
+    links.new(m_ch_fl.outputs[0], m_ch_all.inputs[0])
+    links.new(m_ch_mp.outputs[0], m_ch_all.inputs[1])
+    ch_r_gain = _build_roughness_gain_delta(
+        nodes, links, m_ch_all.outputs[0], g_in.outputs["粗糙度增益"], g_in.outputs["粗糙度增益权重"], 1280, -820
+    )
+
     aniso_out = _new_math(nodes, "MINIMUM", (1380, -600), use_clamp=True, val1=0.95)
     links.new(g_in.outputs["各向异性"], aniso_out.inputs[0])
 
     links.new(bump.outputs["Normal"], g_out.inputs["法线"])
     links.new(g_in.outputs["倒角切线"], g_out.inputs["切向"])
     links.new(r_off.outputs[0], g_out.inputs["粗糙度偏移"])
+    links.new(ch_r_gain, g_out.inputs["粗糙度增益偏移"])
     links.new(aniso_out.outputs[0], g_out.inputs["各向异性"])
 
-    ng["cnc_ng_version"] = "2.3.1"
+    ng["cnc_ng_version"] = "2.5.0"
     return ng
 
 
@@ -2241,7 +2576,7 @@ def _copy_node_tree_from_base(src_mat, dst_mat):
                 pass
 
 
-def _wire_bsdf_outputs(nt, bsdf, normal_out, rough_off_out, aniso_out, tangent_out, rough_base_role, rough_add_role, aniso_max_role, y_offset=0):
+def _wire_bsdf_outputs(nt, bsdf, normal_out, rough_off_out, aniso_out, tangent_out, rough_base_role, rough_add_role, aniso_max_role, y_offset=0, rough_gain_out=None):
     """Non-destructively blend CNC outputs into ANY BSDF (Principled, Metallic, Glossy, etc.),
     preserving pre-existing Normal, Roughness, Anisotropy, and Tangent upstream node trees!
     """
@@ -2328,7 +2663,14 @@ def _wire_bsdf_outputs(nt, bsdf, normal_out, rough_off_out, aniso_out, tangent_o
         mul_r[NODE_TAG_PROP] = rough_add_role
         links.new(base_r_out, mul_r.inputs[0])
         links.new(rel_fac.outputs[0], mul_r.inputs[1])
-        links.new(mul_r.outputs[0], rough_sock)
+        if rough_gain_out is not None:
+            add_rg = _new_math(nodes, "ADD", (bx + 40, by + 20), use_clamp=True)
+            add_rg.label = "粗糙度增益叠加"
+            links.new(mul_r.outputs[0], add_rg.inputs[0])
+            links.new(rough_gain_out, add_rg.inputs[1])
+            links.new(add_rg.outputs[0], rough_sock)
+        else:
+            links.new(mul_r.outputs[0], rough_sock)
 
     # 4. Anisotropic (Principled) OR Anisotropy (Metallic / Glossy)
     #    Screen blend: 1 - (1 - orig) * (1 - cnc) -> preserves full variation of pre-linked maps without flat clipping!
@@ -2429,8 +2771,8 @@ def _inject_pocket_nodes(mat, obj, scene, df_image=None, kind="POCKET"):
     links.new(uv_df.outputs["UV"], tex_df.inputs["Vector"])
 
     uv_aux_add = _new_vec_math(nodes, "ADD", (bx - 1140, by - 260))
-    uv_aux_add.label = "辅助通道 UV (+0.5)"
-    uv_aux_add.inputs[1].default_value = (0.5, 0.0, 0.0)
+    uv_aux_add.label = "辅助通道 UV (+1/3)"
+    uv_aux_add.inputs[1].default_value = (1.0 / 3.0, 0.0, 0.0)
     uv_aux_add[NODE_TAG_PROP] = ROLE_POCKET_DF_UV_AUX
     links.new(uv_df.outputs["UV"], uv_aux_add.inputs[0])
 
@@ -2444,17 +2786,33 @@ def _inject_pocket_nodes(mat, obj, scene, df_image=None, kind="POCKET"):
         tex_df_aux.image = df_image
     links.new(uv_aux_add.outputs["Vector"], tex_df_aux.inputs["Vector"])
 
+    uv_core_add = _new_vec_math(nodes, "ADD", (bx - 1140, by - 420))
+    uv_core_add.label = "核心通道 UV (+2/3)"
+    uv_core_add.inputs[1].default_value = (2.0 / 3.0, 0.0, 0.0)
+    uv_core_add[NODE_TAG_PROP] = ROLE_POCKET_DF_UV_CORE
+    links.new(uv_df.outputs["UV"], uv_core_add.inputs[0])
+
+    tex_df_core = nodes.new("ShaderNodeTexImage")
+    tex_df_core.label = f"CNC {lbl_prefix}距离场贴图 (内部规整核心)"
+    tex_df_core.interpolation = "Linear"
+    tex_df_core.extension = "EXTEND"
+    tex_df_core.location = (bx - 920, by - 360)
+    tex_df_core[NODE_TAG_PROP] = ROLE_POCKET_DF_IMG_CORE
+    if df_image is not None:
+        tex_df_core.image = df_image
+    links.new(uv_core_add.outputs["Vector"], tex_df_core.inputs["Vector"])
+
     uv_local = nodes.new("ShaderNodeUVMap")
     uv_local.uv_map = uv_local_name
     uv_local.label = f"{lbl_prefix}局部平面坐标"
-    uv_local.location = (bx - 920, by - 440)
+    uv_local.location = (bx - 920, by - 580)
     uv_local[NODE_TAG_PROP] = ROLE_POCKET_LOCAL_UV
 
     tan_local = nodes.new("ShaderNodeTangent")
     tan_local.direction_type = "UV_MAP"
     tan_local.uv_map = uv_local_name
     tan_local.label = f"{lbl_prefix}局部平面切线"
-    tan_local.location = (bx - 920, by - 600)
+    tan_local.location = (bx - 920, by - 740)
     tan_local[NODE_TAG_PROP] = ROLE_POCKET_TANGENT
 
     geom = nodes.new("ShaderNodeNewGeometry")
@@ -2464,8 +2822,11 @@ def _inject_pocket_nodes(mat, obj, scene, df_image=None, kind="POCKET"):
     extra_links = [
         (tan_local.outputs["Tangent"], "平面U切线"),
         (tex_df.outputs["Color"], "距离场像素"),
+        (tex_df.outputs["Alpha"], "距离场核心转角"),
         (tex_df_aux.outputs["Color"], "距离场辅助"),
         (tex_df_aux.outputs["Alpha"], "距离场弧长"),
+        (tex_df_core.outputs["Color"], "距离场核心"),
+        (tex_df_core.outputs["Alpha"], "距离场核心弧长"),
         (uv_local.outputs["UV"], "局部平面坐标"),
     ]
     norm_cache = {}
@@ -2486,6 +2847,7 @@ def _inject_pocket_nodes(mat, obj, scene, df_image=None, kind="POCKET"):
             rough_add_role=ROLE_POCKET_ROUGH_ADD,
             aniso_max_role=ROLE_POCKET_ANISO_MAX,
             y_offset=-idx * 40,
+            rough_gain_out=grp.outputs.get("粗糙度增益偏移"),
         )
 
 
@@ -2574,6 +2936,7 @@ def _inject_sidewall_nodes(mat, obj):
             rough_add_role=ROLE_SIDEWALL_ROUGH_ADD,
             aniso_max_role=ROLE_SIDEWALL_ANISO_MAX,
             y_offset=-idx * 40,
+            rough_gain_out=grp.outputs.get("粗糙度增益偏移"),
         )
 
 
@@ -2625,6 +2988,7 @@ def _inject_fillet_nodes(mat, obj):
             rough_add_role=ROLE_FILLET_ROUGH_ADD,
             aniso_max_role=ROLE_FILLET_ANISO_MAX,
             y_offset=-idx * 40,
+            rough_gain_out=grp.outputs.get("粗糙度增益偏移"),
         )
 
 
@@ -2676,6 +3040,7 @@ def _inject_chamfer_nodes(mat, obj):
             rough_add_role=ROLE_CHAMFER_ROUGH_ADD,
             aniso_max_role=ROLE_CHAMFER_ANISO_MAX,
             y_offset=-idx * 40,
+            rough_gain_out=grp.outputs.get("粗糙度增益偏移"),
         )
 
 
@@ -2781,6 +3146,10 @@ def _apply_pocket_values_to_node(grp_node, obj, scene=None, kind="POCKET"):
         _set_input_if_exists(grp_node, "进给/转速比 (毫米/齿)", op.flat_feed_per_tooth_mm)
         _set_input_if_exists(grp_node, "交汇接刀痕", op.flat_junction_mark_strength)
         _set_input_if_exists(grp_node, "凹腔模式", POCKET_MODE_INDEX.get(op.flat_mode, 0.0))
+        _set_input_if_exists(grp_node, "走刀顺序", CUTTING_ORDER_INDEX.get(op.flat_cutting_order, 0.0))
+        _set_input_if_exists(grp_node, "外圈精修刀数", float(op.flat_outer_finish_passes))
+        _set_input_if_exists(grp_node, "粗糙度增益", op.flat_roughness_gain)
+        _set_input_if_exists(grp_node, "粗糙度增益权重", op.flat_roughness_gain_weight)
         _set_input_if_exists(grp_node, "方向角度 (度)", op.flat_parallel_angle)
         _set_input_if_exists(grp_node, "中心 X 偏移 (毫米)", op.flat_spiral_offset_x)
         _set_input_if_exists(grp_node, "中心 Y 偏移 (毫米)", op.flat_spiral_offset_y)
@@ -2798,6 +3167,10 @@ def _apply_pocket_values_to_node(grp_node, obj, scene=None, kind="POCKET"):
         _set_input_if_exists(grp_node, "进给/转速比 (毫米/齿)", op.feed_per_tooth_mm)
         _set_input_if_exists(grp_node, "交汇接刀痕", op.junction_mark_strength)
         _set_input_if_exists(grp_node, "凹腔模式", POCKET_MODE_INDEX.get(op.pocket_mode, 0.0))
+        _set_input_if_exists(grp_node, "走刀顺序", CUTTING_ORDER_INDEX.get(op.cutting_order, 0.0))
+        _set_input_if_exists(grp_node, "外圈精修刀数", float(op.outer_finish_passes))
+        _set_input_if_exists(grp_node, "粗糙度增益", op.roughness_gain)
+        _set_input_if_exists(grp_node, "粗糙度增益权重", op.roughness_gain_weight)
         _set_input_if_exists(grp_node, "方向角度 (度)", op.parallel_angle)
         _set_input_if_exists(grp_node, "中心 X 偏移 (毫米)", op.spiral_offset_x)
         _set_input_if_exists(grp_node, "中心 Y 偏移 (毫米)", op.spiral_offset_y)
@@ -2819,6 +3192,8 @@ def _apply_sidewall_values_to_node(grp_node, obj):
     _set_input_if_exists(grp_node, "层切步距 (毫米)", op.stepdown_mm)
     _set_input_if_exists(grp_node, "层切痕强度", op.stepdown_strength)
     _set_input_if_exists(grp_node, "刀刃螺旋角 (度)", op.flute_helix_deg)
+    _set_input_if_exists(grp_node, "粗糙度增益", op.sidewall_roughness_gain)
+    _set_input_if_exists(grp_node, "粗糙度增益权重", op.sidewall_roughness_gain_weight)
 
 
 def _apply_fillet_values_to_node(grp_node, obj):
@@ -2834,6 +3209,8 @@ def _apply_fillet_values_to_node(grp_node, obj):
     _set_input_if_exists(grp_node, "进给/转速比 (毫米/齿)", op.fillet_feed_pitch_mm)
     _set_input_if_exists(grp_node, "法线强度", op.fillet_normal_strength)
     _set_input_if_exists(grp_node, "各向异性", op.fillet_anisotropy)
+    _set_input_if_exists(grp_node, "粗糙度增益", op.fillet_roughness_gain)
+    _set_input_if_exists(grp_node, "粗糙度增益权重", op.fillet_roughness_gain_weight)
 
 
 def _apply_chamfer_values_to_node(grp_node, obj):
@@ -2849,6 +3226,8 @@ def _apply_chamfer_values_to_node(grp_node, obj):
     _set_input_if_exists(grp_node, "纵向刃纹强度", op.chamfer_edge_groove)
     _set_input_if_exists(grp_node, "法线强度", op.chamfer_normal_strength)
     _set_input_if_exists(grp_node, "各向异性", op.chamfer_anisotropy)
+    _set_input_if_exists(grp_node, "粗糙度增益", op.chamfer_roughness_gain)
+    _set_input_if_exists(grp_node, "粗糙度增益权重", op.chamfer_roughness_gain_weight)
 
 
 def _apply_decorative_values_to_node(grp_node, obj):
@@ -3005,22 +3384,30 @@ def _update_planar_material_image(obj, df_image, scene, kind="POCKET"):
         nt = _ensure_material_node_tree(m)
         tex = _find_tagged_node(nt, ROLE_POCKET_DF_IMG)
         tex_aux = _find_tagged_node(nt, ROLE_POCKET_DF_IMG_AUX)
+        tex_core = _find_tagged_node(nt, ROLE_POCKET_DF_IMG_CORE)
         grps = _find_all_tagged_nodes(nt, ROLE_POCKET_GROUP)
         tan = _find_tagged_node(nt, ROLE_POCKET_TANGENT)
-        has_aux_link = bool(grps) and all(
+        has_v25_links = bool(grps) and all(
             g.inputs.get("距离场辅助") is not None
             and g.inputs["距离场辅助"].is_linked
             and g.inputs.get("距离场弧长") is not None
             and g.inputs["距离场弧长"].is_linked
+            and g.inputs.get("距离场核心") is not None
+            and g.inputs["距离场核心"].is_linked
+            and g.inputs.get("距离场核心弧长") is not None
+            and g.inputs["距离场核心弧长"].is_linked
+            and g.outputs.get("粗糙度增益偏移") is not None
+            and g.outputs["粗糙度增益偏移"].is_linked
             for g in grps
         )
-        if tex is None or tex_aux is None or not grps or tan is None or not has_aux_link:
+        if tex is None or tex_aux is None or tex_core is None or not grps or tan is None or not has_v25_links:
             sync_derived_material(m, obj, scene, df_image=df_image)
         else:
             if df_image is not None:
                 df_image.alpha_mode = "CHANNEL_PACKED"
                 tex.image = df_image
                 tex_aux.image = df_image
+                tex_core.image = df_image
             for g in grps:
                 _apply_pocket_values_to_node(g, obj, scene, kind=kind)
 
@@ -3041,7 +3428,11 @@ def push_object_pocket_params(obj, scene=None):
             continue
         m = _ensure_unique_object_slot_material(obj, slot)
         nt = _ensure_material_node_tree(m)
-        for grp in _find_all_tagged_nodes(nt, ROLE_POCKET_GROUP):
+        grps = _find_all_tagged_nodes(nt, ROLE_POCKET_GROUP)
+        if not grps or _find_tagged_node(nt, ROLE_POCKET_DF_IMG_CORE) is None:
+            sync_derived_material(m, obj, scene)
+            continue
+        for grp in grps:
             _apply_pocket_values_to_node(grp, obj, scene, kind="POCKET")
 
 
@@ -3053,7 +3444,11 @@ def push_object_flat_params(obj, scene=None):
             continue
         m = _ensure_unique_object_slot_material(obj, slot)
         nt = _ensure_material_node_tree(m)
-        for grp in _find_all_tagged_nodes(nt, ROLE_POCKET_GROUP):
+        grps = _find_all_tagged_nodes(nt, ROLE_POCKET_GROUP)
+        if not grps or _find_tagged_node(nt, ROLE_POCKET_DF_IMG_CORE) is None:
+            sync_derived_material(m, obj, scene)
+            continue
+        for grp in grps:
             _apply_pocket_values_to_node(grp, obj, scene, kind="FLAT")
 
 
@@ -3065,10 +3460,16 @@ def push_object_sidewall_params(obj):
             continue
         m = _ensure_unique_object_slot_material(obj, slot)
         nt = _ensure_material_node_tree(m)
-        if _find_tagged_node(nt, ROLE_SIDEWALL_AXIS_ATTR) is None:
+        grps = _find_all_tagged_nodes(nt, ROLE_SIDEWALL_GROUP)
+        need_sync = (
+            _find_tagged_node(nt, ROLE_SIDEWALL_AXIS_ATTR) is None
+            or not grps
+            or any(g.outputs.get("粗糙度增益偏移") is None or not g.outputs["粗糙度增益偏移"].is_linked for g in grps)
+        )
+        if need_sync:
             sync_derived_material(m, obj, scene=None)
             continue
-        for grp in _find_all_tagged_nodes(nt, ROLE_SIDEWALL_GROUP):
+        for grp in grps:
             _apply_sidewall_values_to_node(grp, obj)
 
 
@@ -3080,7 +3481,11 @@ def push_object_fillet_params(obj):
             continue
         m = _ensure_unique_object_slot_material(obj, slot)
         nt = _ensure_material_node_tree(m)
-        for grp in _find_all_tagged_nodes(nt, ROLE_FILLET_GROUP):
+        grps = _find_all_tagged_nodes(nt, ROLE_FILLET_GROUP)
+        if not grps or any(g.outputs.get("粗糙度增益偏移") is None or not g.outputs["粗糙度增益偏移"].is_linked for g in grps):
+            sync_derived_material(m, obj, scene=None)
+            continue
+        for grp in grps:
             _apply_fillet_values_to_node(grp, obj)
 
 
@@ -3092,7 +3497,11 @@ def push_object_chamfer_params(obj):
             continue
         m = _ensure_unique_object_slot_material(obj, slot)
         nt = _ensure_material_node_tree(m)
-        for grp in _find_all_tagged_nodes(nt, ROLE_CHAMFER_GROUP):
+        grps = _find_all_tagged_nodes(nt, ROLE_CHAMFER_GROUP)
+        if not grps or any(g.outputs.get("粗糙度增益偏移") is None or not g.outputs["粗糙度增益偏移"].is_linked for g in grps):
+            sync_derived_material(m, obj, scene=None)
+            continue
+        for grp in grps:
             _apply_chamfer_values_to_node(grp, obj)
 
 

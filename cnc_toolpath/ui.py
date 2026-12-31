@@ -6,6 +6,9 @@ import bpy
 from .constants import (
     ADDON_VERSION,
     CHAMFER_MODE_MULTI,
+    CONTOUR_METHOD_CAM_RADIUS,
+    CONTOUR_METHOD_CLASSIC,
+    CUTTING_ORDER_INSIDE_OUT,
     DECORATIVE_MODE_CIRCULAR_CD,
     DECORATIVE_MODE_CLOUS_DE_PARIS,
     DECORATIVE_MODE_FAN_SCALLOP,
@@ -57,6 +60,10 @@ class CNC_PT_main_panel(bpy.types.Panel):
             fc = op.flat_face_count
             gc = op.flat_group_count
             mode_prop = "flat_mode"
+            cm_prop = "flat_contour_method"
+            cr_prop = "flat_corner_radius_mm"
+            co_prop = "flat_cutting_order"
+            ofp_prop = "flat_outer_finish_passes"
             angle_prop = "flat_parallel_angle"
             sx_prop = "flat_spiral_offset_x"
             sy_prop = "flat_spiral_offset_y"
@@ -73,11 +80,17 @@ class CNC_PT_main_panel(bpy.types.Panel):
             jm_prop = "flat_junction_mark_strength"
             ns_prop = "flat_normal_strength"
             an_prop = "flat_anisotropy"
+            rg_prop = "flat_roughness_gain"
+            rgw_prop = "flat_roughness_gain_weight"
             res_prop = "flat_group_resolution"
         else:
             fc = op.pocket_face_count
             gc = op.pocket_group_count
             mode_prop = "pocket_mode"
+            cm_prop = "contour_method"
+            cr_prop = "corner_radius_mm"
+            co_prop = "cutting_order"
+            ofp_prop = "outer_finish_passes"
             angle_prop = "parallel_angle"
             sx_prop = "spiral_offset_x"
             sy_prop = "spiral_offset_y"
@@ -94,9 +107,13 @@ class CNC_PT_main_panel(bpy.types.Panel):
             jm_prop = "junction_mark_strength"
             ns_prop = "normal_strength"
             an_prop = "pocket_anisotropy"
+            rg_prop = "roughness_gain"
+            rgw_prop = "roughness_gain_weight"
             res_prop = "group_resolution"
 
         cur_mode = getattr(op, mode_prop)
+        cur_cm = getattr(op, cm_prop)
+        cur_co = getattr(op, co_prop)
 
         if has_assigned:
             status_txt = f"{tr('Ready')} · {fc} {tr('Faces')} / {gc} {tr('Groups')}"
@@ -108,12 +125,26 @@ class CNC_PT_main_panel(bpy.types.Panel):
         b_strat = layout.box()
         b_strat.label(text="Toolpath Strategy", icon="CURVE_PATH")
         b_strat.prop(op, mode_prop, text="")
-        if cur_mode == POCKET_MODE_PARALLEL:
+        if cur_mode == POCKET_MODE_CONTOUR:
+            b_strat.prop(op, cm_prop, text="")
+            if cur_cm == CONTOUR_METHOD_CAM_RADIUS:
+                row_r = b_strat.row(align=True)
+                row_r.prop(op, cr_prop)
+                row_r.operator("cnc_toolpath.update_selected", text="", icon="FILE_REFRESH")
+            row_ord = b_strat.row(align=True)
+            row_ord.prop(op, co_prop, expand=True)
+            if cur_co == CUTTING_ORDER_INSIDE_OUT:
+                b_strat.prop(op, ofp_prop)
+        elif cur_mode == POCKET_MODE_PARALLEL:
             b_strat.prop(op, angle_prop)
+            row_ord = b_strat.row(align=True)
+            row_ord.prop(op, co_prop, expand=True)
         elif cur_mode == POCKET_MODE_SPIRAL:
             col = b_strat.column(align=True)
             col.prop(op, sx_prop)
             col.prop(op, sy_prop)
+            row_ord = b_strat.row(align=True)
+            row_ord.prop(op, co_prop, expand=True)
             b_strat.label(text="Auto Center + Offset · Counter-Clockwise", icon="INFO")
         elif cur_mode == POCKET_MODE_FACE_MILL:
             col = b_strat.column(align=True)
@@ -133,8 +164,10 @@ class CNC_PT_main_panel(bpy.types.Panel):
         col.prop(op, step_prop)
         col.prop(op, sc_prop)
         col.prop(op, bl_prop)
-        if cur_mode == POCKET_MODE_CONTOUR:
-            col.prop(op, cs_prop)
+        if cur_mode == POCKET_MODE_CONTOUR and cur_cm == CONTOUR_METHOD_CLASSIC:
+            row_cs = col.row(align=True)
+            row_cs.prop(op, cs_prop)
+            row_cs.operator("cnc_toolpath.update_selected", text="", icon="FILE_REFRESH")
 
         # 3. Bottom Feed Arcs & Micro Detail
         b_feed = layout.box()
@@ -152,6 +185,9 @@ class CNC_PT_main_panel(bpy.types.Panel):
         col = b_opt.column(align=True)
         col.prop(op, ns_prop)
         col.prop(op, an_prop)
+        col.separator(factor=0.35)
+        col.prop(op, rg_prop)
+        col.prop(op, rgw_prop)
         col.separator(factor=0.4)
         col.prop(op, res_prop)
 
@@ -249,6 +285,9 @@ class CNC_PT_main_panel(bpy.types.Panel):
         col.separator(factor=0.4)
         col.prop(op, "sidewall_strength")
         col.prop(op, "sidewall_reflect_boost")
+        col.separator(factor=0.35)
+        col.prop(op, "sidewall_roughness_gain")
+        col.prop(op, "sidewall_roughness_gain_weight")
 
     def _draw_fillet_tab(self, layout, obj, has_f):
         op = obj.cnc_toolpath
@@ -285,6 +324,9 @@ class CNC_PT_main_panel(bpy.types.Panel):
         col.separator(factor=0.4)
         col.prop(op, "fillet_normal_strength")
         col.prop(op, "fillet_anisotropy")
+        col.separator(factor=0.35)
+        col.prop(op, "fillet_roughness_gain")
+        col.prop(op, "fillet_roughness_gain_weight")
 
     def _draw_chamfer_tab(self, layout, obj, has_c):
         op = obj.cnc_toolpath
@@ -316,6 +358,9 @@ class CNC_PT_main_panel(bpy.types.Panel):
         col = b_sh.column(align=True)
         col.prop(op, "chamfer_normal_strength")
         col.prop(op, "chamfer_anisotropy")
+        col.separator(factor=0.35)
+        col.prop(op, "chamfer_roughness_gain")
+        col.prop(op, "chamfer_roughness_gain_weight")
 
     def draw(self, context):
         layout = self.layout

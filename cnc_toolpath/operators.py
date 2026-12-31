@@ -651,7 +651,19 @@ class CNC_OT_apply_preset(bpy.types.Operator):
 
         target_planar = "FLAT" if sp.active_ui_tab == "FLAT" else "POCKET"
         for obj in targets:
+            op = obj.cnc_toolpath
+            prev_p_df = (op.contour_method, round(op.corner_radius_mm, 4), round(op.corner_smooth_mm, 4))
+            prev_f_df = (op.flat_contour_method, round(op.flat_corner_radius_mm, 4), round(op.flat_corner_smooth_mm, 4))
             apply_preset_to_object(preset, obj, target_planar=target_planar)
+            cur_p_df = (op.contour_method, round(op.corner_radius_mm, 4), round(op.corner_smooth_mm, 4))
+            cur_f_df = (op.flat_contour_method, round(op.flat_corner_radius_mm, 4), round(op.flat_corner_smooth_mm, 4))
+            if obj.mode == "OBJECT":
+                if cur_p_df != prev_p_df and get_pocket_material_indices(obj):
+                    res = bake_object_pocket_distance_field(obj, scene)
+                    update_pocket_material_image(obj, res.get("image"), scene)
+                if cur_f_df != prev_f_df and get_flat_material_indices(obj):
+                    res = bake_object_flat_distance_field(obj, scene)
+                    update_flat_material_image(obj, res.get("image"), scene)
             push_all_object_params(obj, scene)
 
         self.report({"INFO"}, f"{tr('Preset applied')}: {tr(preset['name'])}")

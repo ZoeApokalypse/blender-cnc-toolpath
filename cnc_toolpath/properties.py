@@ -13,6 +13,10 @@ from bpy.props import (
 from .constants import (
     CHAMFER_MODE_MULTI,
     CHAMFER_MODE_SINGLE,
+    CONTOUR_METHOD_CAM_RADIUS,
+    CONTOUR_METHOD_CLASSIC,
+    CUTTING_ORDER_INSIDE_OUT,
+    CUTTING_ORDER_OUTSIDE_IN,
     DECORATIVE_MODE_CIRCULAR_CD,
     DECORATIVE_MODE_CLOUS_DE_PARIS,
     DECORATIVE_MODE_FAN_SCALLOP,
@@ -27,9 +31,12 @@ from .constants import (
     DEFAULT_CHAMFER_MODE,
     DEFAULT_CHAMFER_NORMAL_STRENGTH,
     DEFAULT_CHAMFER_STEPOVER_MM,
+    DEFAULT_CONTOUR_METHOD,
+    DEFAULT_CORNER_RADIUS_MM,
     DEFAULT_CORNER_SMOOTH_MM,
     DEFAULT_CUTTER_BLUNTNESS,
     DEFAULT_CUTTER_DIAMETER_MM,
+    DEFAULT_CUTTING_ORDER,
     DEFAULT_DECORATIVE_ANGLE_DEG,
     DEFAULT_DECORATIVE_ANISOTROPY,
     DEFAULT_DECORATIVE_CIRCULAR,
@@ -63,8 +70,11 @@ from .constants import (
     DEFAULT_JUNCTION_MARK_STRENGTH,
     DEFAULT_MACRO_BAND_WIDTH_MM,
     DEFAULT_NORMAL_STRENGTH,
+    DEFAULT_OUTER_FINISH_PASSES,
     DEFAULT_POCKET_ANISOTROPY,
     DEFAULT_REALISM,
+    DEFAULT_ROUGHNESS_GAIN,
+    DEFAULT_ROUGHNESS_GAIN_WEIGHT,
     DEFAULT_SCALLOP_HEIGHT_UM,
     DEFAULT_SIDEWALL_AXIS,
     DEFAULT_SIDEWALL_REFLECT_BOOST,
@@ -81,6 +91,12 @@ from .constants import (
     POCKET_MODE_SPIRAL,
     POCKET_MODE_TROCHOIDAL,
 )
+from .geometry_pocket import (
+    bake_object_flat_distance_field,
+    bake_object_pocket_distance_field,
+    get_flat_material_indices,
+    get_pocket_material_indices,
+)
 from .geometry_sidewall import build_object_sidewall_uvs
 from .presets import get_preset_enum_items
 from .shaders import (
@@ -90,6 +106,8 @@ from .shaders import (
     push_object_flat_params,
     push_object_pocket_params,
     push_object_sidewall_params,
+    update_flat_material_image,
+    update_pocket_material_image,
 )
 
 _DECORATIVE_MODE_ITEMS = [
@@ -109,6 +127,16 @@ _PLANAR_MODE_ITEMS = [
     (POCKET_MODE_TROCHOIDAL, "Trochoidal HSM", "High-speed dynamic crescent clearing toolpaths"),
 ]
 
+_CONTOUR_METHOD_ITEMS = [
+    (CONTOUR_METHOD_CLASSIC, "Classic Distance Field", "Concentric Euclidean distance field (corner arc centers stay anchored on the outer boundary)", "", 0),
+    (CONTOUR_METHOD_CAM_RADIUS, "CAM Constant Corner Radius", "Real CAM rolling-ball contour offset: constant corner radius with moving arc centers all the way to the core", "", 1),
+]
+
+_CUTTING_ORDER_ITEMS = [
+    (CUTTING_ORDER_OUTSIDE_IN, "Outside-In", "Cut from outer wall inward; each inner pass overlaps and clips the previous outer pass", "", 0),
+    (CUTTING_ORDER_INSIDE_OUT, "Inside-Out", "Cut neat regularized inner core outward; final outer contour passes wrap bosses/holes and overwrite inner passes", "", 1),
+]
+
 _RESOLUTION_ITEMS = [
     ("512", "512", "512 px (Fastest)"),
     ("1024", "1024", "1024 px"),
@@ -124,11 +152,37 @@ def _on_object_pocket_update(self, context):
         push_object_pocket_params(obj, scene)
 
 
+def _on_object_pocket_df_mode_update(self, context):
+    obj = getattr(self, "id_data", None)
+    scene = context.scene if context else None
+    if obj is None or obj.type != "MESH" or scene is None:
+        return
+    if obj.mode == "OBJECT" and get_pocket_material_indices(obj):
+        res = bake_object_pocket_distance_field(obj, scene)
+        update_pocket_material_image(obj, res.get("image"), scene)
+        push_object_pocket_params(obj, scene)
+    else:
+        obj.cnc_toolpath.pocket_df_valid = False
+
+
 def _on_object_flat_update(self, context):
     obj = getattr(self, "id_data", None)
     scene = context.scene if context else None
     if obj is not None:
         push_object_flat_params(obj, scene)
+
+
+def _on_object_flat_df_mode_update(self, context):
+    obj = getattr(self, "id_data", None)
+    scene = context.scene if context else None
+    if obj is None or obj.type != "MESH" or scene is None:
+        return
+    if obj.mode == "OBJECT" and get_flat_material_indices(obj):
+        res = bake_object_flat_distance_field(obj, scene)
+        update_flat_material_image(obj, res.get("image"), scene)
+        push_object_flat_params(obj, scene)
+    else:
+        obj.cnc_toolpath.flat_df_valid = False
 
 
 def _on_object_sidewall_param_update(self, context):
@@ -210,6 +264,39 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         description="Milling toolpath strategy for pocket faces on this object",
         items=_PLANAR_MODE_ITEMS,
         default=POCKET_MODE_CONTOUR,
+        update=_on_object_pocket_update,
+    )
+    contour_method: EnumProperty(
+        name="Contour Algorithm",
+        description="Choose Classic Distance Field (fixed outer corner centers) or CAM Constant Corner Radius (moving arc centers per pass)",
+        items=_CONTOUR_METHOD_ITEMS,
+        default=DEFAULT_CONTOUR_METHOD,
+        update=_on_object_pocket_df_mode_update,
+    )
+    corner_radius_mm: FloatProperty(
+        name="CAM Corner Radius (mm)",
+        description="Constant turning arc radius maintained across every contour pass with moving arc centers (click Refresh after changing)",
+        default=DEFAULT_CORNER_RADIUS_MM,
+        min=0.2,
+        soft_min=0.5,
+        soft_max=8.0,
+        max=25.0,
+        precision=2,
+        step=10,
+    )
+    cutting_order: EnumProperty(
+        name="Cutting Order",
+        description="Step-over cutting sequence: Outside-In or Inside-Out (later passes overwrite earlier passes; Inside-Out starts from a neat regularized core)",
+        items=_CUTTING_ORDER_ITEMS,
+        default=DEFAULT_CUTTING_ORDER,
+        update=_on_object_pocket_update,
+    )
+    outer_finish_passes: IntProperty(
+        name="Outer Finish Passes",
+        description="Number of outer contour passes wrapping bosses/holes that overwrite the regularized inner core in Inside-Out mode (0 = pure boundary offset)",
+        default=DEFAULT_OUTER_FINISH_PASSES,
+        min=0,
+        max=8,
         update=_on_object_pocket_update,
     )
     parallel_angle: FloatProperty(
@@ -393,6 +480,28 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         step=2,
         update=_on_object_pocket_update,
     )
+    roughness_gain: FloatProperty(
+        name="Roughness Gain",
+        description="Signed roughness offset added to blade-swept areas (negative = shinier burnished floor, positive = rougher matte cut)",
+        default=DEFAULT_ROUGHNESS_GAIN,
+        min=-0.50,
+        soft_min=-0.30,
+        soft_max=0.30,
+        max=0.50,
+        precision=3,
+        step=1,
+        update=_on_object_pocket_update,
+    )
+    roughness_gain_weight: FloatProperty(
+        name="Roughness Gain Weight",
+        description="Contrast weight separating blade-swept troughs from residual cusp ridges on both main toolpaths and feed arcs (0 = uniform, 1 = sharp trough isolation)",
+        default=DEFAULT_ROUGHNESS_GAIN_WEIGHT,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        step=2,
+        update=_on_object_pocket_update,
+    )
 
     # =====================================================================
     # 2. Flat (`平面` / `_平面`) — 5th Independent Type (Full Pocket Engine Reuse!)
@@ -402,6 +511,39 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         description="Milling toolpath strategy for flat faces on this object",
         items=_PLANAR_MODE_ITEMS,
         default=POCKET_MODE_CONTOUR,
+        update=_on_object_flat_update,
+    )
+    flat_contour_method: EnumProperty(
+        name="Contour Algorithm",
+        description="Choose Classic Distance Field (fixed outer corner centers) or CAM Constant Corner Radius (moving arc centers per pass)",
+        items=_CONTOUR_METHOD_ITEMS,
+        default=DEFAULT_CONTOUR_METHOD,
+        update=_on_object_flat_df_mode_update,
+    )
+    flat_corner_radius_mm: FloatProperty(
+        name="CAM Corner Radius (mm)",
+        description="Constant turning arc radius maintained across every contour pass with moving arc centers (click Refresh after changing)",
+        default=DEFAULT_CORNER_RADIUS_MM,
+        min=0.2,
+        soft_min=0.5,
+        soft_max=8.0,
+        max=25.0,
+        precision=2,
+        step=10,
+    )
+    flat_cutting_order: EnumProperty(
+        name="Cutting Order",
+        description="Step-over cutting sequence: Outside-In or Inside-Out (later passes overwrite earlier passes; Inside-Out starts from a neat regularized core)",
+        items=_CUTTING_ORDER_ITEMS,
+        default=DEFAULT_CUTTING_ORDER,
+        update=_on_object_flat_update,
+    )
+    flat_outer_finish_passes: IntProperty(
+        name="Outer Finish Passes",
+        description="Number of outer contour passes wrapping bosses/holes that overwrite the regularized inner core in Inside-Out mode (0 = pure boundary offset)",
+        default=DEFAULT_OUTER_FINISH_PASSES,
+        min=0,
+        max=8,
         update=_on_object_flat_update,
     )
     flat_parallel_angle: FloatProperty(
@@ -585,6 +727,28 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         step=2,
         update=_on_object_flat_update,
     )
+    flat_roughness_gain: FloatProperty(
+        name="Roughness Gain",
+        description="Signed roughness offset added to blade-swept areas (negative = shinier burnished floor, positive = rougher matte cut)",
+        default=DEFAULT_ROUGHNESS_GAIN,
+        min=-0.50,
+        soft_min=-0.30,
+        soft_max=0.30,
+        max=0.50,
+        precision=3,
+        step=1,
+        update=_on_object_flat_update,
+    )
+    flat_roughness_gain_weight: FloatProperty(
+        name="Roughness Gain Weight",
+        description="Contrast weight separating blade-swept troughs from residual cusp ridges on both main toolpaths and feed arcs (0 = uniform, 1 = sharp trough isolation)",
+        default=DEFAULT_ROUGHNESS_GAIN_WEIGHT,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        step=2,
+        update=_on_object_flat_update,
+    )
 
     # =====================================================================
     # 3. Sidewall (`侧壁` / `_竖纹`) — Per-Object Parameters
@@ -708,6 +872,28 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         step=100,
         update=_on_object_sidewall_param_update,
     )
+    sidewall_roughness_gain: FloatProperty(
+        name="Roughness Gain",
+        description="Signed roughness offset added to blade-swept areas (negative = shinier burnished wall, positive = rougher matte cut)",
+        default=DEFAULT_ROUGHNESS_GAIN,
+        min=-0.50,
+        soft_min=-0.30,
+        soft_max=0.30,
+        max=0.50,
+        precision=3,
+        step=1,
+        update=_on_object_sidewall_param_update,
+    )
+    sidewall_roughness_gain_weight: FloatProperty(
+        name="Roughness Gain Weight",
+        description="Contrast weight separating blade-swept troughs from flute & Z-stepdown cusp ridges (0 = uniform, 1 = sharp trough isolation)",
+        default=DEFAULT_ROUGHNESS_GAIN_WEIGHT,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        step=2,
+        update=_on_object_sidewall_param_update,
+    )
 
     # =====================================================================
     # 4. Fillet (`圆角` / `_圆角`) — Per-Object Parameters
@@ -808,6 +994,28 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         step=2,
         update=_on_object_fillet_update,
     )
+    fillet_roughness_gain: FloatProperty(
+        name="Roughness Gain",
+        description="Signed roughness offset added to blade-swept areas on fillets (negative = shinier, positive = rougher)",
+        default=DEFAULT_ROUGHNESS_GAIN,
+        min=-0.50,
+        soft_min=-0.30,
+        soft_max=0.30,
+        max=0.50,
+        precision=3,
+        step=1,
+        update=_on_object_fillet_update,
+    )
+    fillet_roughness_gain_weight: FloatProperty(
+        name="Roughness Gain Weight",
+        description="Contrast weight separating ball-nose troughs from residual scallop & feed ridges (0 = uniform, 1 = sharp trough isolation)",
+        default=DEFAULT_ROUGHNESS_GAIN_WEIGHT,
+        min=0.0,
+        max=1.0,
+        precision=2,
+        step=2,
+        update=_on_object_fillet_update,
+    )
 
     # =====================================================================
     # 5. Chamfer (`倒角` / `_倒角`) — Per-Object Parameters
@@ -902,6 +1110,28 @@ class CNCToolpathObjectSettings(bpy.types.PropertyGroup):
         default=DEFAULT_CHAMFER_ANISOTROPY,
         min=0.0,
         max=0.95,
+        precision=2,
+        step=2,
+        update=_on_object_chamfer_update,
+    )
+    chamfer_roughness_gain: FloatProperty(
+        name="Roughness Gain",
+        description="Signed roughness offset added to blade-swept areas on chamfers (negative = shinier, positive = rougher)",
+        default=DEFAULT_ROUGHNESS_GAIN,
+        min=-0.50,
+        soft_min=-0.30,
+        soft_max=0.30,
+        max=0.50,
+        precision=3,
+        step=1,
+        update=_on_object_chamfer_update,
+    )
+    chamfer_roughness_gain_weight: FloatProperty(
+        name="Roughness Gain Weight",
+        description="Contrast weight separating flute-swept bevel areas from residual flute & step ridges (0 = uniform, 1 = sharp isolation)",
+        default=DEFAULT_ROUGHNESS_GAIN_WEIGHT,
+        min=0.0,
+        max=1.0,
         precision=2,
         step=2,
         update=_on_object_chamfer_update,

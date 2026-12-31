@@ -12,6 +12,7 @@ import numpy as np
 from mathutils import Vector
 
 from .constants import (
+    CONTOUR_METHOD_CAM_RADIUS,
     FLAT_MAT_SUFFIX,
     MAX_ATLAS_DIM,
     MIN_TILE_DIM,
@@ -233,6 +234,22 @@ def _extract_group_2d_data(bm, face_indices, u_axis, v_axis, scale_xyz):
     cx_sum = 0.0
     cy_sum = 0.0
 
+    # Build 2D vertex-connected islands (so disconnected coplanar pockets each get their own core polygon!)
+    n_verts_total = len(id_to_xy_mm)
+    parent = list(range(n_verts_total))
+
+    def _uf_find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _uf_union(a, b):
+        ra, rb = _uf_find(a), _uf_find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    tris_vids = []
     for fi in face_indices:
         f = bm.faces[fi]
         v_ids = []
@@ -245,6 +262,7 @@ def _extract_group_2d_data(bm, face_indices, u_axis, v_axis, scale_xyz):
                 vid = len(id_to_xy_mm)
                 pos_key_to_id[key] = vid
                 id_to_xy_mm.append((p.dot(u_axis) * 1000.0, p.dot(v_axis) * 1000.0))
+                parent.append(vid)
             v_ids.append(vid)
             v_xy.append(id_to_xy_mm[vid])
 
@@ -254,20 +272,40 @@ def _extract_group_2d_data(bm, face_indices, u_axis, v_axis, scale_xyz):
             b = v_ids[(i + 1) % n_verts]
             if a == b:
                 continue
+            _uf_union(a, b)
             ekey = (a, b) if a < b else (b, a)
             edge_counts[ekey] += 1
 
         # Triangulate polygon fan in 2D
         p0 = v_xy[0]
+        v0_id = v_ids[0]
         for i in range(1, n_verts - 1):
             p1 = v_xy[i]
             p2 = v_xy[i + 1]
             tri_area = 0.5 * abs((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]))
             if tri_area > 1e-10:
                 tris_2d.append((p0, p1, p2))
+                tris_vids.append(v0_id)
                 area_sum += tri_area
                 cx_sum += tri_area * (p0[0] + p1[0] + p2[0]) / 3.0
                 cy_sum += tri_area * (p0[1] + p1[1] + p2[1]) / 3.0
+
+    # Group boundary vertices & triangles per connected 2D island
+    island_tris_map = defaultdict(list)
+    for tri, vid0 in zip(tris_2d, tris_vids):
+        island_tris_map[_uf_find(vid0)].append(tri)
+    island_pts_map = defaultdict(list)
+    for (a, b), count in edge_counts.items():
+        if count == 1:
+            r = _uf_find(a)
+            island_pts_map[r].append(id_to_xy_mm[a])
+            island_pts_map[r].append(id_to_xy_mm[b])
+    islands_2d = []
+    for r, tlist in island_tris_map.items():
+        pts = island_pts_map.get(r)
+        if not pts:
+            pts = [pt for tri in tlist for pt in tri]
+        islands_2d.append({"tris_2d": tlist, "pts_2d": pts})
 
     # Boundary segments: edges belonging to exactly 1 face in the group
     boundary_segs = []
@@ -304,6 +342,7 @@ def _extract_group_2d_data(bm, face_indices, u_axis, v_axis, scale_xyz):
         "cy_mm": cy_mm,
         "boundary_segs": boundary_segs,
         "tris_2d": tris_2d,
+        "islands_2d": islands_2d,
     }
 
 
@@ -364,20 +403,412 @@ def _gaussian_smooth_2d(arr, sigma_px):
     return out
 
 
-def _chain_boundary_arc_lengths(boundary_segs_px, inside_mask, seg_id_map, d_mm, mm_per_px):
+def _exact_disk_max_2d(arr, r_px):
+    """Exact 2D Euclidean disk grayscale dilation: M[y, x] = max_{dx^2 + dy^2 <= r_px^2} arr[y+dy, x+dx]."""
+    r_px = int(r_px)
+    if r_px <= 0:
+        return arr.astype(np.float32, copy=True)
+    by_dx = {}
+    r2 = r_px * r_px
+    for dy in range(r_px + 1):
+        dx = int(math.floor(math.sqrt(r2 - dy * dy)))
+        by_dx.setdefault(dx, []).append(dy)
+
+    out = np.full_like(arr, -1e30, dtype=np.float32)
+    hcur = arr.astype(np.float32, copy=True)
+    for step_x in range(r_px + 1):
+        if step_x > 0:
+            nxt = hcur.copy()
+            nxt[:, 1:] = np.maximum(nxt[:, 1:], hcur[:, :-1])
+            nxt[:, :-1] = np.maximum(nxt[:, :-1], hcur[:, 1:])
+            hcur = nxt
+        dys = by_dx.get(step_x)
+        if dys:
+            for dy in dys:
+                if dy == 0:
+                    np.maximum(out, hcur, out=out)
+                else:
+                    out[dy:, :] = np.maximum(out[dy:, :], hcur[:-dy, :])
+                    out[:dy, :] = np.maximum(out[:dy, :], hcur[0:1, :])
+                    out[:-dy, :] = np.maximum(out[:-dy, :], hcur[dy:, :])
+                    out[-dy:, :] = np.maximum(out[-dy:, :], hcur[-1:, :])
+    return out
+
+
+def _fast_disk_max_2d(arr, r_px, max_direct_r=36):
+    """Exact disk max with automatic pyramid acceleration only when r_px > max_direct_r.
+    Returns (m_disk_smooth, m_disk_raw, scale_factor).
+    """
+    if r_px <= max_direct_r:
+        m_raw = _exact_disk_max_2d(arr, int(round(r_px)))
+        m_sm = _gaussian_smooth_2d(m_raw, 0.85)
+        return m_sm, m_raw, 1
+    s = int(math.ceil(r_px / float(max_direct_r)))
+    h, w = arr.shape
+    hs = max(4, (h + s - 1) // s)
+    ws = max(4, (w + s - 1) // s)
+    ap = np.pad(arr, ((0, hs * s - h), (0, ws * s - w)), mode="edge")
+    small = ap.reshape(hs, s, ws, s).max(axis=(1, 3))
+    r_small = max(1, int(round(r_px / float(s))))
+    m_small = _exact_disk_max_2d(small, r_small)
+
+    ys = (np.arange(h, dtype=np.float32) + 0.5) / float(s) - 0.5
+    xs = (np.arange(w, dtype=np.float32) + 0.5) / float(s) - 0.5
+    y0 = np.clip(np.floor(ys).astype(np.int32), 0, hs - 1)
+    y1 = np.clip(y0 + 1, 0, hs - 1)
+    wy = np.clip(ys - y0, 0.0, 1.0)[:, None]
+    x0 = np.clip(np.floor(xs).astype(np.int32), 0, ws - 1)
+    x1 = np.clip(x0 + 1, 0, ws - 1)
+    wx = np.clip(xs - x0, 0.0, 1.0)[None, :]
+    top = m_small[y0[:, None], x0[None, :]] * (1.0 - wx) + m_small[y0[:, None], x1[None, :]] * wx
+    bot = m_small[y1[:, None], x0[None, :]] * (1.0 - wx) + m_small[y1[:, None], x1[None, :]] * wx
+    m_raw = (top * (1.0 - wy) + bot * wy).astype(np.float32)
+    m_sm = _gaussian_smooth_2d(m_raw, 0.9 * float(s))
+    return m_sm, m_raw, s
+
+
+def _jfa_nearest_seed_2d(seed_mask, seed_val):
+    """Separable JFA+1 returning (dist_px, nearest_val) from True pixels in seed_mask."""
+    h, w = seed_mask.shape
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    sx = np.where(seed_mask, xx, -1e9).astype(np.float32)
+    sy = np.where(seed_mask, yy, -1e9).astype(np.float32)
+    sv = np.where(seed_mask, seed_val, -1e9).astype(np.float32)
+    best_d2 = np.where(seed_mask, 0.0, 1e30).astype(np.float32)
+
+    max_dim = max(w, h)
+    step = 1 << max(0, (max_dim - 1).bit_length() - 1)
+    steps = []
+    while step >= 1:
+        steps.append(step)
+        step >>= 1
+    steps.append(1)
+
+    for k in steps:
+        if k < w:
+            for dx in (-k, k):
+                x0_d = max(0, -dx)
+                x1_d = w - max(0, dx)
+                x0_s = max(0, dx)
+                x1_s = w - max(0, -dx)
+                nsx = sx[:, x0_s:x1_s]
+                nsy = sy[:, x0_s:x1_s]
+                nd2 = (xx[:, x0_d:x1_d] - nsx) ** 2 + (yy[:, x0_d:x1_d] - nsy) ** 2
+                bd = best_d2[:, x0_d:x1_d]
+                imp = nd2 < bd
+                bd[imp] = nd2[imp]
+                sx[:, x0_d:x1_d][imp] = nsx[imp]
+                sy[:, x0_d:x1_d][imp] = nsy[imp]
+                sv[:, x0_d:x1_d][imp] = sv[:, x0_s:x1_s][imp]
+        if k < h:
+            for dy in (-k, k):
+                y0_d = max(0, -dy)
+                y1_d = h - max(0, dy)
+                y0_s = max(0, dy)
+                y1_s = h - max(0, -dy)
+                nsx = sx[y0_s:y1_s, :]
+                nsy = sy[y0_s:y1_s, :]
+                nd2 = (xx[y0_d:y1_d, :] - nsx) ** 2 + (yy[y0_d:y1_d, :] - nsy) ** 2
+                bd = best_d2[y0_d:y1_d, :]
+                imp = nd2 < bd
+                bd[imp] = nd2[imp]
+                sx[y0_d:y1_d, :][imp] = nsx[imp]
+                sy[y0_d:y1_d, :][imp] = nsy[imp]
+                sv[y0_d:y1_d, :][imp] = sv[y0_s:y1_s, :][imp]
+    return np.sqrt(best_d2), sv
+
+
+def _apply_cam_constant_radius_df(d_e, inside, r_c_mm, mm_per_px):
+    """Real CAM morphological rolling-ball constant-corner-radius distance field!
+
+    Every inward contour level set {p : D_cam(p) = t} keeps a constant turning radius r_c
+    whose arc center moves steadily inward along the angle bisector (Mastercam/Fusion 360
+    High-Speed Corner Rounding / Follow-Periphery), smoothly collapsing to concentric stadium
+    or spiral core loops around every local medial ridge without plateaus or sharp miters!
+    """
+    r_px = float(r_c_mm) / max(float(mm_per_px), 1e-6)
+    if r_px < 0.75:
+        return d_e.copy()
+
+    d_pos = np.where(inside, d_e, -1e4).astype(np.float32)
+    m_sm, m_raw, scale_f = _fast_disk_max_2d(d_pos, r_px)
+    d_morph = m_sm - float(r_c_mm)
+
+    # Identify exact local medial ridges/cores (d_E == M) so cores & narrow channels fill at unit speed
+    tol = max(0.45 * float(scale_f) * float(mm_per_px), 1e-3)
+    ridge_mask = inside & (d_e > 0.5 * float(mm_per_px)) & (d_e >= m_raw - tol)
+    if np.any(ridge_mask):
+        dist_r_px, ridge_val = _jfa_nearest_seed_2d(ridge_mask, d_e)
+        dist_r_mm = dist_r_px * float(mm_per_px)
+        core_fill = np.where(dist_r_mm <= float(r_c_mm), ridge_val - dist_r_mm, -1e9)
+        d_in = np.maximum(d_morph, core_fill)
+    else:
+        d_in = d_morph
+
+    d_in = np.minimum(d_in, d_e)
+    return np.where(inside, d_in, d_e).astype(np.float32)
+
+
+def _convex_hull_2d(pts):
+    """Andrew's monotone chain 2D convex hull returning unique CCW vertices."""
+    uniq = sorted({(round(float(x), 4), round(float(y), 4)) for (x, y) in pts})
+    if len(uniq) <= 2:
+        return uniq
+
+    def _cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower = []
+    for p in uniq:
+        while len(lower) >= 2 and _cross(lower[-2], lower[-1], p) <= 1e-7:
+            lower.pop()
+        lower.append(p)
+    upper = []
+    for p in reversed(uniq):
+        while len(upper) >= 2 and _cross(upper[-2], upper[-1], p) <= 1e-7:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _poly_area_perim(poly):
+    n = len(poly)
+    if n < 3:
+        return 0.0, 0.0
+    area2 = 0.0
+    perim = 0.0
+    for i in range(n):
+        x0, y0 = poly[i]
+        x1, y1 = poly[(i + 1) % n]
+        area2 += x0 * y1 - x1 * y0
+        perim += math.hypot(x1 - x0, y1 - y0)
+    return 0.5 * abs(area2), perim
+
+
+def _min_area_obb_2d(hull):
+    """Compute minimum-area oriented bounding rectangle (4 CCW vertices) around a 2D convex hull."""
+    n = len(hull)
+    if n < 3:
+        return hull
+    best_area = 1e30
+    best_rect = None
+    for i in range(n):
+        x0, y0 = hull[i]
+        x1, y1 = hull[(i + 1) % n]
+        dx = x1 - x0
+        dy = y1 - y0
+        el = math.hypot(dx, dy)
+        if el < 1e-8:
+            continue
+        ux, uy = dx / el, dy / el
+        vx, vy = -uy, ux
+        min_u = min_v = 1e30
+        max_u = max_v = -1e30
+        for px, py in hull:
+            pu = px * ux + py * uy
+            pv = px * vx + py * vy
+            if pu < min_u:
+                min_u = pu
+            if pu > max_u:
+                max_u = pu
+            if pv < min_v:
+                min_v = pv
+            if pv > max_v:
+                max_v = pv
+        area = (max_u - min_u) * (max_v - min_v)
+        if area < best_area:
+            best_area = area
+            best_rect = [
+                (min_u * ux + min_v * vx, min_u * uy + min_v * vy),
+                (max_u * ux + min_v * vx, max_u * uy + min_v * vy),
+                (max_u * ux + max_v * vx, max_u * uy + max_v * vy),
+                (min_u * ux + max_v * vx, min_u * uy + max_v * vy),
+            ]
+    return best_rect if best_rect is not None else hull
+
+
+def _choose_regularized_core_polygon(pts_px):
+    """Pick the real-world CAM regularized inner core polygon for a 2D pocket island.
+
+    - Rectangular / bossed-rectangular / slotted pockets -> Minimum-Area OBB (clean straight rectangles!)
+    - Triangular / circular / hexagonal pockets -> Clean Convex Hull (preserves natural geometry!)
+    """
+    hull = _convex_hull_2d(pts_px)
+    if len(hull) < 3:
+        return hull
+    obb = _min_area_obb_2d(hull)
+    h_area, h_perim = _poly_area_perim(hull)
+    o_area, _ = _poly_area_perim(obb)
+    if o_area > 1e-6 and h_perim > 1e-6:
+        fill_ratio = h_area / o_area
+        circularity = 4.0 * math.pi * h_area / (h_perim * h_perim)
+        if fill_ratio > 0.76 and circularity < 0.86:
+            return obb
+    return hull
+
+
+def _compute_convex_poly_core_fields(poly_px, width, height, mm_per_px, cam_corner_radius_mm=0.0):
+    """Exact vectorized distance, smooth gradient, and Steiner (s0, theta) inside a convex core polygon!"""
+    m = len(poly_px)
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    xx += 0.5
+    yy += 0.5
+
+    if m < 3:
+        z = np.zeros((height, width), dtype=np.float32)
+        return z, np.ones_like(z), z, z, z
+
+    # Ensure CCW orientation so interior lies on LEFT normal (-ty, tx)
+    area2 = 0.0
+    for i in range(m):
+        area2 += poly_px[i][0] * poly_px[(i + 1) % m][1] - poly_px[(i + 1) % m][0] * poly_px[i][1]
+    if area2 < 0.0:
+        poly_px = list(reversed(poly_px))
+
+    # Build edge vectors, inward normals, and exact Steiner accumulation along CCW convex polygon
+    txs = []
+    tys = []
+    lens_mm = []
+    for i in range(m):
+        ax, ay = poly_px[i]
+        bx, by = poly_px[(i + 1) % m]
+        el_px = max(math.hypot(bx - ax, by - ay), 1e-8)
+        txs.append((bx - ax) / el_px)
+        tys.append((by - ay) / el_px)
+        lens_mm.append(el_px * float(mm_per_px))
+
+    alphas = []
+    for i in range(m):
+        pi = (i - 1) % m
+        cross = txs[pi] * tys[i] - tys[pi] * txs[i]
+        dot = txs[pi] * txs[i] + tys[pi] * tys[i]
+        alphas.append(max(0.0, math.atan2(cross, dot)))  # convex CCW polygon -> concave inward turns >= 0
+
+    s0_e = np.zeros(m, dtype=np.float32)
+    ka_e = np.zeros(m, dtype=np.float32)
+    nx_e = np.zeros(m, dtype=np.float32)
+    ny_e = np.zeros(m, dtype=np.float32)
+    c_st = np.zeros(m, dtype=np.float32)
+    c_en = np.zeros(m, dtype=np.float32)
+    len_e = np.asarray(lens_mm, dtype=np.float32)
+    s_acc = 0.0
+    k_acc = 0.0
+    r_c = float(cam_corner_radius_mm)
+    for i in range(m):
+        if i > 0 and alphas[i] > 1e-5:
+            th_i = min(math.tan(0.5 * alphas[i]), 2.5)
+            k_acc -= 2.0 * th_i
+            if r_c > 1e-4:
+                s_acc += r_c * (alphas[i] - 2.0 * th_i)
+        s0_e[i] = s_acc
+        ka_e[i] = k_acc
+        nx_e[i] = -tys[i]
+        ny_e[i] = txs[i]
+        c_st[i] = alphas[i]
+        c_en[i] = alphas[(i + 1) % m]
+        s_acc += float(lens_mm[i])
+
+    # Exact signed distance inside convex polygon = min over edges of signed half-plane distance
+    d_min = np.full((height, width), 1e30, dtype=np.float32)
+    best_e = np.zeros((height, width), dtype=np.int32)
+    best_t = np.zeros((height, width), dtype=np.float32)
+    for i in range(m):
+        ax, ay = poly_px[i]
+        bx, by = poly_px[(i + 1) % m]
+        dx = bx - ax
+        dy = by - ay
+        el_px = max(math.hypot(dx, dy), 1e-8)
+        sd = ((xx - ax) * float(nx_e[i]) + (yy - ay) * float(ny_e[i])) * float(mm_per_px)
+        imp = sd < d_min
+        if np.any(imp):
+            d_min[imp] = sd[imp]
+            best_e[imp] = i
+            t_p = np.clip(((xx[imp] - ax) * dx + (yy[imp] - ay) * dy) / (el_px * el_px), 0.0, 1.0)
+            best_t[imp] = t_p
+
+    in_core = d_min > 0.0
+    d_core = d_min.copy()
+    if r_c > 1e-4:
+        d_core = _apply_cam_constant_radius_df(d_min, in_core, r_c, mm_per_px)
+        # Smooth gradient directly from d_core (exact moving-center corner tangents!)
+        gy_raw, gx_raw = np.gradient(d_core)
+        gn = np.hypot(gx_raw, gy_raw)
+        gx_raw = np.where(gn > 1e-6, gx_raw / np.maximum(gn, 1e-6), nx_e[best_e])
+        gy_raw = np.where(gn > 1e-6, gy_raw / np.maximum(gn, 1e-6), ny_e[best_e])
+    else:
+        gx_raw = nx_e[best_e]
+        gy_raw = ny_e[best_e]
+
+    gx_coh = _gaussian_smooth_2d(gx_raw.astype(np.float32), 1.5)
+    gy_coh = _gaussian_smooth_2d(gy_raw.astype(np.float32), 1.5)
+
+    s0_map = s0_e[best_e] + best_t * len_e[best_e]
+    th_map = ka_e[best_e].copy()
+
+    # Apply exact C0-continuous filleted-corner Steiner arc-length inside CAM constant-radius corners!
+    if r_c > 1e-4:
+        nx_p = nx_e[best_e]
+        ny_p = ny_e[best_e]
+        ang_turn = np.arctan2(nx_p * gy_raw - ny_p * gx_raw, nx_p * gx_raw + ny_p * gy_raw)
+        in_arc = in_core & ((d_min - d_core) > 1e-4)
+        d_cur = np.maximum(d_core, 0.0)
+        ce = c_en[best_e]
+        cs = c_st[best_e]
+        m_end = in_arc & (ce > 0.05) & (ang_turn > 0.005)
+        if np.any(m_end):
+            half_a = 0.5 * ce
+            phi_a = np.clip(ang_turn, 0.0, half_a)
+            u_arc = phi_a / np.maximum(half_a, 1e-4)
+            th_h = np.minimum(np.tan(half_a), 2.5)
+            s_v = s0_e[best_e] + len_e[best_e]
+            th_sm = ka_e[best_e] - u_arc * th_h
+            s0_sm = s_v - r_c * th_h + r_c * phi_a - d_cur * (1.0 - u_arc) * th_h
+            s0_map = np.where(m_end, s0_sm, s0_map)
+            th_map = np.where(m_end, th_sm, th_map)
+        m_st = in_arc & (~m_end) & (cs > 0.05) & (ang_turn < -0.005)
+        if np.any(m_st):
+            half_a = 0.5 * cs
+            psi_a = np.clip(-ang_turn, 0.0, half_a)
+            u_arc = psi_a / np.maximum(half_a, 1e-4)
+            th_h = np.minimum(np.tan(half_a), 2.5)
+            s_v = s0_e[best_e]
+            th_sm = ka_e[best_e] + u_arc * th_h
+            s0_sm = s_v + r_c * th_h - r_c * psi_a + d_cur * (1.0 - u_arc) * th_h
+            s0_map = np.where(m_st, s0_sm, s0_map)
+            th_map = np.where(m_st, th_sm, th_map)
+
+    # Mask the single closing wrap seam of the closed core polygon into vector length (preserves direction!)
+    d_pos_c = np.maximum(d_core, 0.0)
+    s0p = np.pad(s0_map, ((1, 1), (1, 1)), mode="edge")
+    thp = np.pad(th_map, ((1, 1), (1, 1)), mode="edge")
+    dpp = np.pad(d_pos_c, ((1, 1), (1, 1)), mode="edge")
+    s0c = s0p[1:-1, 1:-1]
+    thc = thp[1:-1, 1:-1]
+    dpc = dpp[1:-1, 1:-1]
+    ds_l = np.abs((s0c - s0p[1:-1, :-2]) + 0.5 * (dpc + dpp[1:-1, :-2]) * (thc - thp[1:-1, :-2]))
+    ds_r = np.abs((s0c - s0p[1:-1, 2:]) + 0.5 * (dpc + dpp[1:-1, 2:]) * (thc - thp[1:-1, 2:]))
+    ds_u = np.abs((s0c - s0p[:-2, 1:-1]) + 0.5 * (dpc + dpp[:-2, 1:-1]) * (thc - thp[:-2, 1:-1]))
+    ds_d = np.abs((s0c - s0p[2:, 1:-1]) + 0.5 * (dpc + dpp[2:, 1:-1]) * (thc - thp[2:, 1:-1]))
+    max_dsc = np.maximum.reduce([ds_l, ds_r, ds_u, ds_d])
+    wrap_j_c = (max_dsc > max(4.0 * float(mm_per_px), 0.22)).astype(np.float32)
+    wrap_s_c = np.clip(_gaussian_smooth_2d(wrap_j_c, 0.95) * 1.6, 0.0, 1.0)
+    seam_scale = np.maximum(1.0 - 0.90 * wrap_s_c, 0.10)
+    gx_coh = (gx_coh * seam_scale).astype(np.float32)
+    gy_coh = (gy_coh * seam_scale).astype(np.float32)
+
+    return d_core, gx_coh, gy_coh, s0_map, th_map
+
+
+def _chain_boundary_arc_lengths(boundary_segs_px, inside_mask, seg_id_map, d_mm, mm_per_px, cam_corner_radius_mm=0.0):
     """Chain boundary segments into ordered polylines/loops oriented with pocket interior on the LEFT.
 
-    Implements exact Steiner-Minkowski parallel-offset arc-length geometry:
+    Implements exact Steiner-Minkowski parallel-offset arc-length geometry (supporting both classic
+    mitered corners and CAM constant-corner-radius filleted turns):
       - Every closed/open chain is oriented so `inside_mask == True` lies on the LEFT normal (-ty, tx).
       - Every closed loop is rotated to start at its sharpest CONCAVE corner (hiding wrap seam on the
         existing medial axis), or for purely convex loops (e.g. circular bolt holes) at the vertex
         with minimum interior reach (shortest possible seam at the narrowest pinch point).
-      - Accumulates both base boundary length S0 (mm) and exact signed turning coefficient kappa_acc:
-          * Convex turn (alpha < 0, outward pie-wedge):  delta_kappa = -alpha > 0
-          * Concave turn (alpha > 0, inward miter cut):  delta_kappa = -2 * min(tan(alpha/2), 3.732) < 0
-      - Together with vertex pie-wedge angles, `S0 + d_pass * Theta` maintains exact unit tangential
-        speed (||dS/ds|| == 1) and ZERO radial shear (dS/dd == 0) across straight edges, rounded
-        fillets, circular bolt holes, and concave pockets!
+      - Accumulates both base boundary length S0 (mm) and exact signed turning coefficient kappa_acc.
     """
     n = len(boundary_segs_px)
     seg_s0_mm = np.zeros(n, dtype=np.float32)
@@ -388,6 +819,8 @@ def _chain_boundary_arc_lengths(boundary_segs_px, inside_mask, seg_id_map, d_mm,
     seg_ny = np.zeros(n, dtype=np.float32)
     seg_convex_start = np.zeros(n, dtype=np.float32)
     seg_convex_end = np.zeros(n, dtype=np.float32)
+    seg_concave_start = np.zeros(n, dtype=np.float32)
+    seg_concave_end = np.zeros(n, dtype=np.float32)
     if n == 0:
         return (
             seg_s0_mm,
@@ -398,6 +831,8 @@ def _chain_boundary_arc_lengths(boundary_segs_px, inside_mask, seg_id_map, d_mm,
             seg_ny,
             seg_convex_start,
             seg_convex_end,
+            seg_concave_start,
+            seg_concave_end,
         )
 
     height, width = inside_mask.shape
@@ -575,6 +1010,7 @@ def _chain_boundary_arc_lengths(boundary_segs_px, inside_mask, seg_id_map, d_mm,
         # Step D: Accumulate exact Steiner-Minkowski base length S0 & offset rate kappa_acc
         s_acc = 0.0
         k_acc = 0.0
+        r_cam = float(cam_corner_radius_mm)
         for k in range(m):
             e_idx, d_sign, _k_from, _k_to = chain[k]
             if k > 0:
@@ -583,9 +1019,12 @@ def _chain_boundary_arc_lengths(boundary_segs_px, inside_mask, seg_id_map, d_mm,
                     # Convex corner (fans outward into pocket interior): arc length grows by +d * (-a)
                     k_acc += -a
                 elif a > 0.0:
-                    # Concave corner (mitered inward): offset length shortens by -2 * d * tan(a/2)
-                    # Cap extreme sliver hairpin turns so thin CAD artifacts don't skew Theta
-                    k_acc -= 2.0 * min(math.tan(0.5 * a), 2.5)
+                    # Concave corner: offset length shortens by -2 * d * tan(a/2)
+                    th_a = min(math.tan(0.5 * a), 2.5)
+                    k_acc -= 2.0 * th_a
+                    if r_cam > 1e-4:
+                        # Exact constant-radius fillet vs sharp miter length shift: r_c * (a - 2*tan(a/2))
+                        s_acc += r_cam * (a - 2.0 * th_a)
 
             seg_s0_mm[e_idx] = s_acc
             seg_kappa_acc[e_idx] = k_acc
@@ -593,8 +1032,10 @@ def _chain_boundary_arc_lengths(boundary_segs_px, inside_mask, seg_id_map, d_mm,
             seg_nx[e_idx] = -tys[k]
             seg_ny[e_idx] = txs[k]
             seg_convex_start[e_idx] = max(0.0, -alphas[k]) if (k > 0 or is_closed) else 0.0
+            seg_concave_start[e_idx] = max(0.0, alphas[k]) if (k > 0 or is_closed) else 0.0
             next_a = alphas[(k + 1) % m] if (k + 1 < m or is_closed) else 0.0
             seg_convex_end[e_idx] = max(0.0, -next_a)
+            seg_concave_end[e_idx] = max(0.0, next_a)
             s_acc += float(seg_len_mm[e_idx])
 
     return (
@@ -606,32 +1047,50 @@ def _chain_boundary_arc_lengths(boundary_segs_px, inside_mask, seg_id_map, d_mm,
         seg_ny,
         seg_convex_start,
         seg_convex_end,
+        seg_concave_start,
+        seg_concave_end,
     )
 
 
-def _compute_tile_sdf(boundary_segs_px, tris_px, width, height, mm_per_px, corner_smooth_mm=0.0):
-    """Compute sub-pixel exact 2D Signed Distance Field + Steiner parallel-offset arc-length & masks.
+def _compute_tile_sdf(
+    boundary_segs_px,
+    tris_px,
+    width,
+    height,
+    mm_per_px,
+    corner_smooth_mm=0.0,
+    contour_method="CLASSIC_DF",
+    corner_radius_mm=2.0,
+    islands_px=None,
+):
+    """Compute sub-pixel exact 2D SDF (Classic or CAM Constant-Corner-Radius) + Steiner + Regularized Core.
 
-    Returns tuple (tile_main, tile_aux), each float32 of shape (height, width, 4):
-        tile_main (sampled Cubic):
-            R: signed distance in mm (+ inside pocket, - outside pocket)
+    Returns tuple (tile_main, tile_aux, tile_core), each float32 of shape (height, width, 4):
+        tile_main (Strip 0, sampled Cubic):
+            R: d_wall in mm (+ inside pocket, - outside; Classic DF or CAM Constant-Corner-Radius DF)
             G: smooth inward unit normal X
             B: smooth inward unit normal Y
-            A: 1.0
-        tile_aux (sampled Linear — zero Cubic ringing across seams):
-            R: Theta (radians, cumulative turning angle + exact convex vertex pie-wedge angle)
+            A: theta_core (radians, regularized core Steiner turning angle)
+        tile_aux (Strip 1, sampled Linear):
+            R: theta_wall (radians)
             G: arc_clean_mask (0 on medial axes & 1px loop wrap seam, 1 cleanly inside every pass)
-            B: medial_strength (0 everywhere except converging medial-axis junctions, for 交汇接刀痕)
-            A: S0 (mm, base boundary arc-length so S0 + d_pass * Theta has unit speed & zero shear!)
+            B: medial_strength (convergence-only medial junctions, for 交汇接刀痕)
+            A: s0_wall (mm, wall base arc-length)
+        tile_core (Strip 2, sampled Linear):
+            R: d_core in mm (regularized rectangular/convex core DF for Inside-Out overwrite!)
+            G: gx_core_coh (coherence-weighted core inward normal X)
+            B: gy_core_coh (coherence-weighted core inward normal Y)
+            A: s0_core (mm, core base arc-length)
     """
     n_segs = len(boundary_segs_px)
     if n_segs == 0:
         out_m = np.zeros((height, width, 4), dtype=np.float32)
         out_m[..., 1] = 1.0
-        out_m[..., 3] = 1.0
         out_a = np.zeros((height, width, 4), dtype=np.float32)
         out_a[..., 1] = 1.0
-        return out_m, out_a
+        out_c = np.zeros((height, width, 4), dtype=np.float32)
+        out_c[..., 1] = 1.0
+        return out_m, out_a, out_c
 
     segs = np.asarray(boundary_segs_px, dtype=np.float32)  # (N, 2, 2)
     ax = segs[:, 0, 0]
@@ -785,6 +1244,9 @@ def _compute_tile_sdf(boundary_segs_px, tris_px, width, height, mm_per_px, corne
     sign = np.where(inside, 1.0, -1.0).astype(np.float32)
 
     d_signed = d_mm * sign
+    d_raw_e = d_signed.copy()
+    use_cam_r = (contour_method == CONTOUR_METHOD_CAM_RADIUS) and (float(corner_radius_mm) > 1e-4)
+    cam_r = float(corner_radius_mm) if use_cam_r else 0.0
 
     # Step 5: Exact Steiner-Minkowski parallel-offset coordinates (S0 in mm, Theta in rad)!
     (
@@ -796,7 +1258,11 @@ def _compute_tile_sdf(boundary_segs_px, tris_px, width, height, mm_per_px, corne
         seg_ny,
         seg_convex_start,
         seg_convex_end,
-    ) = _chain_boundary_arc_lengths(boundary_segs_px, inside, seg_id_map, d_mm, mm_per_px)
+        seg_concave_start,
+        seg_concave_end,
+    ) = _chain_boundary_arc_lengths(
+        boundary_segs_px, inside, seg_id_map, d_mm, mm_per_px, cam_corner_radius_mm=cam_r
+    )
 
     t_along = np.where(seg_dir[safe_sid] >= 0.0, proj, 1.0 - proj)
     s0_map = seg_s0_mm[safe_sid] + t_along * seg_len_mm[safe_sid]
@@ -820,15 +1286,56 @@ def _compute_tile_sdf(boundary_segs_px, tris_px, width, height, mm_per_px, corne
     if np.any(at_start):
         theta_map = np.where(at_start, theta_map + np.clip(cw_ang, -conv_start, 0.0), theta_map)
 
-    # Optional HSM corner-rounding smoothing (rounds sharp medial-axis corners like real CAM)
-    if corner_smooth_mm > 1e-4:
+    if use_cam_r:
+        # Real CAM Constant-Corner-Radius (moving arc centers via morphological rolling-ball opening!)
+        d_signed = _apply_cam_constant_radius_df(d_raw_e, inside, cam_r, mm_per_px)
+        # Recompute true tangent-normal field directly from ∇d_signed so tangents & feed arcs sweep every corner arc!
+        gy_c, gx_c = np.gradient(d_signed)
+        gn_c = np.hypot(gx_c, gy_c)
+        gx_raw = np.where(inside & (gn_c > 1e-5), gx_c / np.maximum(gn_c, 1e-5), gx_raw).astype(np.float32)
+        gy_raw = np.where(inside & (gn_c > 1e-5), gy_c / np.maximum(gn_c, 1e-5), gy_raw).astype(np.float32)
+
+        # Exact C0-continuous filleted-corner Steiner arc-length inside concave CAM corner arcs (zero jump!)
+        ang_turn = np.arctan2(nx_p * gy_raw - ny_p * gx_raw, nx_p * gx_raw + ny_p * gy_raw)
+        in_cam_arc = inside & ((d_raw_e - d_signed) > 1e-4)
+        d_cur_w = np.maximum(d_signed, 0.0)
+        conc_end = seg_concave_end[safe_sid]
+        conc_start = seg_concave_start[safe_sid]
+        m_end = in_cam_arc & (conc_end > 0.05) & (ang_turn > 0.005)
+        if np.any(m_end):
+            half_a = 0.5 * conc_end
+            phi_a = np.clip(ang_turn, 0.0, half_a)
+            u_arc = phi_a / np.maximum(half_a, 1e-4)
+            th_h = np.minimum(np.tan(half_a), 2.5)
+            s_v = seg_s0_mm[safe_sid] + seg_len_mm[safe_sid]
+            th_sm = seg_kappa_acc[safe_sid] - u_arc * th_h
+            s0_sm = s_v - cam_r * th_h + cam_r * phi_a - d_cur_w * (1.0 - u_arc) * th_h
+            s0_map = np.where(m_end, s0_sm, s0_map)
+            theta_map = np.where(m_end, th_sm, theta_map)
+        m_st = in_cam_arc & (~m_end) & (conc_start > 0.05) & (ang_turn < -0.005)
+        if np.any(m_st):
+            half_a = 0.5 * conc_start
+            psi_a = np.clip(-ang_turn, 0.0, half_a)
+            u_arc = psi_a / np.maximum(half_a, 1e-4)
+            th_h = np.minimum(np.tan(half_a), 2.5)
+            s_v = seg_s0_mm[safe_sid]
+            th_sm = seg_kappa_acc[safe_sid] + u_arc * th_h
+            s0_sm = s_v + cam_r * th_h - cam_r * psi_a + d_cur_w * (1.0 - u_arc) * th_h
+            s0_map = np.where(m_st, s0_sm, s0_map)
+            theta_map = np.where(m_st, th_sm, theta_map)
+    elif corner_smooth_mm > 1e-4:
+        # Optional Classic-DF Gaussian HSM corner-rounding smoothing
         sigma_px = float(corner_smooth_mm) / max(float(mm_per_px), 1e-5)
         d_smooth = _gaussian_smooth_2d(d_signed, sigma_px)
         blend = np.clip(np.maximum(d_signed, 0.0) / max(float(corner_smooth_mm) * 1.5, 1e-4), 0.0, 1.0)
         d_signed = d_signed * (1.0 - blend) + d_smooth * blend
 
     # Step 6: Compute smooth inward unit normal, tight clean arc mask, and convergence-only medial mask!
-    g_sigma = max(1.5, 0.55 * (float(corner_smooth_mm) / max(float(mm_per_px), 1e-5))) if corner_smooth_mm > 1e-4 else 1.5
+    g_sigma = (
+        max(1.5, 0.55 * (float(corner_smooth_mm) / max(float(mm_per_px), 1e-5)))
+        if (not use_cam_r and corner_smooth_mm > 1e-4)
+        else 1.5
+    )
     gx_blur = _gaussian_smooth_2d(gx_raw, g_sigma)
     gy_blur = _gaussian_smooth_2d(gy_raw, g_sigma)
     grad_coherence = np.clip(np.hypot(gx_blur, gy_blur), 0.0, 1.0)
@@ -836,7 +1343,6 @@ def _compute_tile_sdf(boundary_segs_px, tris_px, width, height, mm_per_px, corne
     gx_unit = np.where(grad_coherence > 1e-5, gx_blur / np.maximum(grad_coherence, 1e-5), 1.0)
     gy_unit = np.where(grad_coherence > 1e-5, gy_blur / np.maximum(grad_coherence, 1e-5), 0.0)
 
-    # Dedicated tight 1.5px coherence for arc_clean_mask so corner_smooth_mm never erases feed arcs near edges!
     if g_sigma > 1.6:
         gx_tight = _gaussian_smooth_2d(gx_raw, 1.5)
         gy_tight = _gaussian_smooth_2d(gy_raw, 1.5)
@@ -844,11 +1350,7 @@ def _compute_tile_sdf(boundary_segs_px, tris_px, width, height, mm_per_px, corne
     else:
         arc_coherence = grad_coherence
 
-    # Physically exact 1-pixel pass-arc discontinuity detector!
-    # In the shader, each pass evaluates S = S0 + d_pass * Theta at CONSTANT d_pass across the pass,
-    # so adjacent pixels p and q differ by (S0_q - S0_p) + d_mid * (Theta_q - Theta_p).
-    # Evaluating at shared d_mid eliminates the spurious Theta * (d_q - d_p) term that falsely masked
-    # outer perimeter loops whenever |Theta| accumulated beyond 4.0 radians!
+    # Physically exact 1-pixel pass-arc discontinuity detector evaluated at shared d_mid
     d_pos = np.maximum(d_signed, 0.0)
     s0_pad = np.pad(s0_map, ((1, 1), (1, 1)), mode="edge")
     th_pad = np.pad(theta_map, ((1, 1), (1, 1)), mode="edge")
@@ -867,11 +1369,10 @@ def _compute_tile_sdf(boundary_segs_px, tris_px, width, height, mm_per_px, corne
     wrap_jump = (max_ds > max(4.0 * float(mm_per_px), 0.22)).astype(np.float32)
     wrap_soft = np.clip(_gaussian_smooth_2d(wrap_jump, 0.85) * 1.5, 0.0, 1.0)
 
-    # Clean feed-arc visibility mask (0 strictly on medial axes & 1px loop wrap seam, 1 cleanly inside every pass)
     t_ac = np.clip((arc_coherence - 0.80) / (0.94 - 0.80), 0.0, 1.0)
     arc_clean_mask = ((t_ac * t_ac * (3.0 - 2.0 * t_ac)) * (1.0 - wrap_soft)).astype(np.float32)
 
-    # Convergence-only medial-axis strength (for independent `交汇接刀痕`, strictly 0 on convex corners & wrap seams!)
+    # Convergence-only medial-axis strength (strictly 0 on smooth CAM corner arcs, convex corners & wrap seams!)
     gxp = np.pad(gx_raw, ((0, 0), (1, 1)), mode="edge")
     gyp = np.pad(gy_raw, ((1, 1), (0, 0)), mode="edge")
     div_g = 0.5 * (gxp[:, 2:] - gxp[:, :-2]) + 0.5 * (gyp[2:, :] - gyp[:-2, :])
@@ -891,18 +1392,63 @@ def _compute_tile_sdf(boundary_segs_px, tris_px, width, height, mm_per_px, corne
     )
     medial_strength = np.where(d_signed > 1.5 * float(mm_per_px), medial_strength, 0.0).astype(np.float32)
 
+    # Step 7: Regularized Per-Island Inner Core Field (for real-world Inside-Out core-overwritten-by-contour!)
+    d_core_map = d_signed.copy()
+    gx_core_coh = (gx_unit * arc_coherence).astype(np.float32)
+    gy_core_coh = (gy_unit * arc_coherence).astype(np.float32)
+    s0_core_map = s0_map.copy()
+    th_core_map = theta_map.copy()
+
+    if islands_px:
+        if len(islands_px) == 1:
+            poly_px = _choose_regularized_core_polygon(islands_px[0]["pts_px"])
+            if len(poly_px) >= 3:
+                d_core_map, gx_core_coh, gy_core_coh, s0_core_map, th_core_map = _compute_convex_poly_core_fields(
+                    poly_px, width, height, mm_per_px, cam_corner_radius_mm=cam_r
+                )
+        else:
+            # Multi-island coplanar group: assign each disconnected island its own exact regularized core!
+            for isl in islands_px:
+                poly_px = _choose_regularized_core_polygon(isl["pts_px"])
+                if len(poly_px) < 3:
+                    continue
+                isl_mask = _rasterize_triangles_mask(isl["tris_px"], width, height)
+                if not np.any(isl_mask):
+                    continue
+                # Pad 2px around island mask so Linear sampling right at island edges sees clean core values
+                m_pad = isl_mask.copy()
+                for _ in range(2):
+                    m_pad[1:, :] |= m_pad[:-1, :]
+                    m_pad[:-1, :] |= m_pad[1:, :]
+                    m_pad[:, 1:] |= m_pad[:, :-1]
+                    m_pad[:, :-1] |= m_pad[:, 1:]
+                dc, gxc, gyc, s0c, thc = _compute_convex_poly_core_fields(
+                    poly_px, width, height, mm_per_px, cam_corner_radius_mm=cam_r
+                )
+                d_core_map[m_pad] = dc[m_pad]
+                gx_core_coh[m_pad] = gxc[m_pad]
+                gy_core_coh[m_pad] = gyc[m_pad]
+                s0_core_map[m_pad] = s0c[m_pad]
+                th_core_map[m_pad] = thc[m_pad]
+
     tile_main = np.empty((height, width, 4), dtype=np.float32)
     tile_main[..., 0] = d_signed
     tile_main[..., 1] = gx_unit
     tile_main[..., 2] = gy_unit
-    tile_main[..., 3] = 1.0
+    tile_main[..., 3] = th_core_map
 
     tile_aux = np.empty((height, width, 4), dtype=np.float32)
     tile_aux[..., 0] = theta_map
     tile_aux[..., 1] = arc_clean_mask
     tile_aux[..., 2] = medial_strength
     tile_aux[..., 3] = s0_map
-    return tile_main, tile_aux
+
+    tile_core = np.empty((height, width, 4), dtype=np.float32)
+    tile_core[..., 0] = d_core_map
+    tile_core[..., 1] = gx_core_coh
+    tile_core[..., 2] = gy_core_coh
+    tile_core[..., 3] = s0_core_map
+    return tile_main, tile_aux, tile_core
 
 
 def _pack_tiles(tile_sizes, max_dim=MAX_ATLAS_DIM):
@@ -1033,9 +1579,11 @@ def bake_object_planar_distance_field(obj, scene, kind="POCKET"):
         for (f_indices, u_ax, v_ax, _n_ax) in raw_groups
     ]
 
-    # Per-object resolution & HSM corner smoothing
+    # Per-object resolution, contour algorithm (Classic DF vs CAM Constant Corner Radius), & smoothing
     group_res = int(op.flat_group_resolution if is_flat else op.group_resolution)
     corner_smooth_mm = float(op.flat_corner_smooth_mm if is_flat else op.corner_smooth_mm)
+    contour_method = op.flat_contour_method if is_flat else op.contour_method
+    corner_radius_mm = float(op.flat_corner_radius_mm if is_flat else op.corner_radius_mm)
     max_span_mm = max(
         max(g["max_x"] - g["min_x"], g["max_y"] - g["min_y"], 1e-3)
         for g in groups
@@ -1069,12 +1617,15 @@ def bake_object_planar_distance_field(obj, scene, kind="POCKET"):
         ]
         placements, atlas_w, atlas_h = _pack_tiles(tile_sizes, max_dim=max_allowed)
 
-    # Allocate dual-half float32 RGBA atlas (Left half: [d, gx, gy, 1]; Right half: [Theta, arc_clean, medial, S0])
-    atlas_w_full = atlas_w * 2
+    # Allocate 3-strip float32 RGBA atlas:
+    #   Strip 0 [0, 1/3]:     [d_wall, gx_w, gy_w, theta_core]
+    #   Strip 1 [1/3, 2/3]:   [theta_w, arc_clean_w, medial_w, s0_w]
+    #   Strip 2 [2/3, 1.0]:   [d_core, gx_core_coh, gy_core_coh, s0_core]
+    atlas_w_full = atlas_w * 3
     atlas = np.zeros((atlas_h, atlas_w_full, 4), dtype=np.float32)
     atlas[:, :atlas_w, 1] = 1.0
-    atlas[:, :atlas_w, 3] = 1.0
-    atlas[:, atlas_w:, 1] = 1.0
+    atlas[:, atlas_w:2 * atlas_w, 1] = 1.0
+    atlas[:, 2 * atlas_w:, 1] = 1.0
 
     # Ensure UV layers exist without altering user's active UV layer
     uv_df_layer = bm.loops.layers.uv.get(uv_df_name)
@@ -1084,7 +1635,7 @@ def bake_object_planar_distance_field(obj, scene, kind="POCKET"):
     if uv_local_layer is None:
         uv_local_layer = bm.loops.layers.uv.new(uv_local_name)
 
-    # Bake each planar group into its dual-half atlas tiles and assign UVs (left half u in [0, 0.5])
+    # Bake each planar group into its 3-strip atlas tiles and assign UVs (Strip 0 u in [0, 1/3])
     for g, (ox, oy, tw, th) in zip(groups, placements):
         span_x = max(g["max_x"] - g["min_x"], 1e-4)
         span_y = max(g["max_y"] - g["min_y"], 1e-4)
@@ -1115,12 +1666,31 @@ def bake_object_planar_distance_field(obj, scene, kind="POCKET"):
             )
             for (p0, p1, p2) in g["tris_2d"]
         ]
+        islands_px = [
+            {
+                "tris_px": [
+                    (_mm_to_tile_px(p0[0], p0[1]), _mm_to_tile_px(p1[0], p1[1]), _mm_to_tile_px(p2[0], p2[1]))
+                    for (p0, p1, p2) in isl["tris_2d"]
+                ],
+                "pts_px": [_mm_to_tile_px(pt[0], pt[1]) for pt in isl["pts_2d"]],
+            }
+            for isl in g.get("islands_2d", [])
+        ]
 
-        tile_main, tile_aux = _compute_tile_sdf(
-            segs_px, tris_px, tw, th, mm_per_px, corner_smooth_mm=corner_smooth_mm
+        tile_main, tile_aux, tile_core = _compute_tile_sdf(
+            segs_px,
+            tris_px,
+            tw,
+            th,
+            mm_per_px,
+            corner_smooth_mm=corner_smooth_mm,
+            contour_method=contour_method,
+            corner_radius_mm=corner_radius_mm,
+            islands_px=islands_px,
         )
         atlas[oy:oy + th, ox:ox + tw, :] = tile_main
         atlas[oy:oy + th, atlas_w + ox:atlas_w + ox + tw, :] = tile_aux
+        atlas[oy:oy + th, 2 * atlas_w + ox:2 * atlas_w + ox + tw, :] = tile_core
 
         u_ax = g["u_axis"]
         v_ax = g["v_axis"]

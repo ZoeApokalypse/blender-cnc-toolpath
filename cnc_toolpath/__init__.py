@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""CNC Toolpath Generator (CNC 刀路生成器) v2.2.0 for Blender 5.2 LTS."""
+"""CNC Toolpath Generator (CNC 刀路生成器) v2.5.0 for Blender 5.2 LTS."""
 
 bl_info = {
     "name": "CNC Toolpath Generator (CNC 刀路)",
-    "author": "CNC Toolpath v2.4",
-    "version": (2, 4, 0),
+    "author": "CNC Toolpath v2.5",
+    "version": (2, 5, 0),
     "blender": (5, 2, 0),
     "location": "View3D > Sidebar (N) > CNC Toolpath",
-    "description": "Per-object physically grounded CNC & horological decorative toolmark generator for Pockets, Flats, Decorative, Sidewalls, Fillets, and Chamfers (EN/ZH/JA)",
+    "description": "Per-object physically grounded CNC & horological toolmark generator with CAM Constant-Corner-Radius, Inside-Out/Outside-In cutting order, and blade-vs-ridge roughness gain (EN/ZH/JA)",
     "category": "Material",
 }
 

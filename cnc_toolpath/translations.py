@@ -54,6 +54,7 @@ _ENTRIES = {
     "Heavy Roughing (Ra 6.3)": ("粗铣强刀纹 (Ra 6.3)", "荒加工・強ツールマーク (Ra 6.3)"),
     "Deep-Pocket Sidewall & Z-Steps": ("深腔侧壁精铣 (竖纹 + Z分层)", "深ポケット側壁仕上げ (縦縞 + Z段差)"),
     "Ball-Nose 3D Fillet & Chamfer": ("球刀圆角与 45° 倒角精加工", "ボールエンドミル R面・面取り仕上げ"),
+    "CAM Pocket (Inside-Out · Const R)": ("CAM 恒定圆角 · 由内向外精铣", "CAM 一定R · 内から外へ仕上げ"),
     "Horology Perlage (Fish Scale)": ("腕表鱼鳞纹 (珍珠纹)", "時計ペルラージュ (鱗紋)"),
     "Côtes de Genève Stripes": ("日内瓦波纹 (瑞士条纹)", "コート・ド・ジュネーブ縞"),
     "Watchback Circular CD": ("表背同心 CD 纹 / 太阳纹", "裏蓋同心円 CD / スピン"),
@@ -93,6 +94,42 @@ _ENTRIES = {
     "Continuous Spiral": ("连续螺旋", "連続スパイラル"),
     "Face Mill": ("面铣飞刀", "フェイスミル"),
     "Trochoidal HSM": ("摆线开粗", "トロコイド荒加工"),
+
+    # CAM Contour Algorithm, Cutting Order & Roughness Gain
+    "Contour Algorithm": ("轮廓距离场算法", "輪郭距離場アルゴリズム"),
+    "Classic Distance Field": ("经典距离场 (定圆心)", "クラシック距離場 (固定中心)"),
+    "CAM Constant Corner Radius": ("CAM 恒定圆角转弯 (动圆心)", "CAM 一定コーナーR (移動中心)"),
+    "CAM Corner Radius (mm)": ("CAM 转弯圆角半径 (毫米)", "CAM コーナーR半径 (mm)"),
+    "Cutting Order": ("走刀顺序", "加工順序"),
+    "Outside-In": ("由外向内", "外から内へ"),
+    "Inside-Out": ("由内向外", "内から外へ"),
+    "Outer Finish Passes": ("外圈覆盖刀数", "外周仕上げパス数"),
+    "Roughness Gain": ("粗糙度增益", "粗さゲイン"),
+    "Roughness Gain Weight": ("粗糙度增益权重", "粗さゲイン重み"),
+    "Choose Classic Distance Field (fixed outer corner centers) or CAM Constant Corner Radius (moving arc centers per pass)": (
+        "选择“经典距离场”（转角圆心锚定最外圈轮廓）或“CAM 恒定圆角转弯”（每圈转弯保持恒定圆角半径且圆心随轮廓向内移动）",
+        "クラシック距離場（外周固定中心）または CAM 一定コーナーR（各パスで一定R・移動中心）を選択",
+    ),
+    "Constant turning arc radius maintained across every contour pass with moving arc centers (click Refresh after changing)": (
+        "每圈轮廓转折处始终保持的恒定转弯圆角半径，圆心随每圈向内移动直至中心（调整后点击右侧刷新生效）",
+        "各輪郭パスで維持される一定コーナーR半径（中心が内側へ移動・変更後は更新ボタンで反映）",
+    ),
+    "Step-over cutting sequence: Outside-In or Inside-Out (later passes overwrite earlier passes; Inside-Out starts from a neat regularized core)": (
+        "选择由外向内或由内向外走刀：模拟后走刀路覆盖先走刀路，由内向外时内部先走规整矩形/凸核再由外圈轮廓覆盖",
+        "外から内へ／内から外へを選択：後パスが前パスを上書きし、内から外へでは規則的な内部コアから開始",
+    ),
+    "Number of outer contour passes wrapping bosses/holes that overwrite the regularized inner core in Inside-Out mode (0 = pure boundary offset)": (
+        "由内向外模式下，沿真实外边界与凸台/孔洞精修并覆盖内部规整矩形刀路的外圈刀数（0 为纯轮廓向内偏置）",
+        "内から外へモードで規則的な内部コアを上書きする外周仕上げパス数（0で純輪郭オフセット）",
+    ),
+    "Signed roughness offset added to blade-swept areas (negative = shinier burnished floor, positive = rougher matte cut)": (
+        "让刀刃走过的地方粗糙度加上此增益值（可为负数：负值更亮更光滑，正值更哑更粗糙）",
+        "刃が通過した面の粗さに加算するゲイン値（負値でより滑らか・正値でより粗く）",
+    ),
+    "Contrast weight separating blade-swept troughs from residual cusp ridges on both main toolpaths and feed arcs (0 = uniform, 1 = sharp trough isolation)": (
+        "区分刀刃走过的地方与两条刀路之间残留峰的权重，同时作用于主刀纹与进给弧纹（0 为整体均匀叠加，1 为仅聚焦刀底谷区）",
+        "刃通過面とパス間カスプ峰を分離する重み（主パスと送り弧の両方に作用・0=均一、1=谷部を鋭く分離）",
+    ),
 
     # Pocket Parameters
     "Group Resolution": ("距离场分辨率", "距離場解像度"),

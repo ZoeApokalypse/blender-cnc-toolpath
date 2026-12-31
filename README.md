@@ -8,6 +8,14 @@ A physically grounded procedural CNC machining & horological decorative toolmark
 
 ---
 
+## CAM Contour & Roughness Gain Showcase / CAM 工艺与粗糙度增益对比 (v2.5.0)
+
+![CAM Constant Corner Radius, Inside-Out Cutting Order & Roughness Gain Showcase](CNC_v25_cam_comparison.jpg)
+
+*Top-left: Classic Distance Field vs CAM Constant Corner Radius (moving arc centers) · Top-right: Outside-In vs Inside-Out (regularized core overwritten by outer contour passes) · Bottom-left: Roughness Gain (`0.0` / `-0.18` burnished gloss floor / `+0.26` matte cut floor) · Bottom-right: Close-up combining all v2.5.0 features.*
+
+---
+
 ## Decorative Finish Showcase / 装饰面工艺展示 (v2.4.0)
 
 ![Decorative Finish 12-Pattern Horology Showcase](CNC_decorative_showcase.jpg)
@@ -19,8 +27,8 @@ A physically grounded procedural CNC machining & horological decorative toolmark
 ## Features / 核心特性
 
 - **6 Independent Per-Object Surface Types / 六大独立单物体加工类型**
-  - **Pocket (`凹腔` / `_刀路`)** & **Flat Face (`平面` / `_平面`)**: Separate UV maps and EXR distance-field caches so inner recessed pockets and outer planar faces run independent strategies on the same mesh. Supports **5 real-world milling modes**:
-    - `Contour Offset` (沿边轮廓)
+  - **Pocket (`凹腔` / `_刀路`)** & **Flat Face (`平面` / `_平面`)**: Separate UV maps and 3-strip EXR distance-field caches so inner recessed pockets and outer planar faces run independent strategies on the same mesh. Supports **5 real-world milling modes**:
+    - `Contour Offset` (沿边轮廓) — now featuring selectable **`Classic Distance Field`** (`经典距离场 · 定圆心`) vs **`CAM Constant Corner Radius`** (`CAM 恒定圆角转弯 · 动圆心`, real morphological rolling-ball offsetting where every pass maintains constant turning radius `r_c` with moving arc centers all the way to the core!) and **`Outside-In` / `Inside-Out`** (`由外向内 / 由内向外`) cutting order with pass-overwrite asymmetry and regularized inner core passes cleanly overwritten by outer finish passes (`Outer Finish Passes`).
     - `Parallel Finish` (平行往复)
     - `Continuous Spiral` (连续螺旋)
     - `Face Mill` (面铣飞刀 + 后刀面交叉网纹)
@@ -38,10 +46,11 @@ A physically grounded procedural CNC machining & horological decorative toolmark
 - **Physically Grounded Toolmark Optics / 物理级微观刀纹与光学**
   - True non-circular **cycloidal bottom-cutter feed arcs** controlled by `Feed / RPM (mm/tooth)` across all 5 planar modes.
   - Independent `Junction Mark` (交汇接刀痕) control strictly confined to converging medial axes.
-  - **Non-destructive Universal BSDF Sync**: Works with **Metallic BSDF**, **Principled BSDF**, **Glossy BSDF**, and multi-BSDF `Mix Shader` trees while preserving pre-linked Normal/Bump maps, CurveMappings, hemisphere-aligned Tangents, Screen-blended Anisotropy, and strictly zero-mean symmetric Roughness blending.
-- **Per-Object Isolation & 11 Built-In + Custom Presets / 单物体隔离与预设系统**
+  - **Roughness Gain & Weight (`粗糙度增益` & `粗糙度增益权重`)** *(New in v2.5.0)*: Signed roughness gain (`-0.50` to `+0.50`) applied to blade-swept areas with bimodal contrast weight (`0.0` uniform → `0.5` linear → `1.0` crisp trough-vs-ridge isolation) acting simultaneously on both main toolpaths and orthogonal bottom-cutter feed arcs (and supported across Pocket, Flat, Sidewall, Fillet, and Chamfer).
+  - **Non-destructive Universal BSDF Sync**: Works with **Metallic BSDF**, **Principled BSDF**, **Glossy BSDF**, and multi-BSDF `Mix Shader` trees while preserving pre-linked Normal/Bump maps, CurveMappings, hemisphere-aligned Tangents, Screen-blended Anisotropy, and strictly zero-mean symmetric Roughness blending (when `Roughness Gain = 0`).
+- **Per-Object Isolation & 12 Built-In + Custom Presets / 单物体隔离与预设系统**
   - Surfaces of the same type on the same object share parameters across multiple material slots, while different objects (including `Shift+D` duplicates) stay completely isolated.
-  - **11 built-in presets** (7 CNC machining + 4 horological decorative presets: *Horology Perlage*, *Côtes de Genève Stripes*, *Watchback Circular CD*, *Solar Guilloché Waves*) plus persistent custom JSON preset Save (`+`) / Delete (`-`) covering all 6 surface types.
+  - **12 built-in presets** (8 CNC machining including *CAM Pocket (Inside-Out · Const R)* + 4 horological decorative presets: *Horology Perlage*, *Côtes de Genève Stripes*, *Watchback Circular CD*, *Solar Guilloché Waves*) plus persistent custom JSON preset Save (`+`) / Delete (`-`) covering all 6 surface types.
 - **Native Trilingual UI / 原生中·英·日三语联动**
   - Symmetric 2×3 surface selector automatically following Blender `Preferences > Interface > Language` (`en_US`, `zh_HANS`, `ja_JP`).
 - **Real-World Reference Library / 真实参考图库**
