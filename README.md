@@ -8,30 +8,6 @@ A physically grounded procedural CNC machining & horological decorative toolmark
 
 ---
 
-## Per-Face-Group CAM Overrides & Fixed Corner Feed Arcs (v2.5.1)
-
-![Per-Linked-Flat-Group CAM Overrides, Adjustable Corner Radius & Continuous Corner Feed Arcs](CNC_v251_per_group_showcase.jpg)
-
-*Top-left: Continuous cycloidal feed arcs across every 90° CAM corner and bolt-hole T-notch (v2.5.1 level-set tangential relaxation) · Top-right: Single object & single material slot per surface type with independent per-linked-flat-face-group overrides (center triangle `CAM R2.8mm`, side triangles `Classic DF`, bezel `CAM R1.6mm + Inside-Out`, lower step `Classic DF + Outside-In`) · Bottom: Adjustable turning corner radius (`R = 1.1 mm` vs `R = 3.2 mm`).*
-
----
-
-## CAM Contour & Roughness Gain Showcase / CAM 工艺与粗糙度增益对比 (v2.5.0)
-
-![CAM Constant Corner Radius, Inside-Out Cutting Order & Roughness Gain Showcase](CNC_v25_cam_comparison.jpg)
-
-*Top-left: Classic Distance Field vs CAM Constant Corner Radius (moving arc centers) · Top-right: Outside-In vs Inside-Out (regularized core overwritten by outer contour passes) · Bottom-left: Roughness Gain (`0.0` / `-0.18` burnished gloss floor / `+0.26` matte cut floor) · Bottom-right: Close-up combining all v2.5.0 features.*
-
----
-
-## Decorative Finish Showcase / 装饰面工艺展示 (v2.4.0)
-
-![Decorative Finish 12-Pattern Horology Showcase](CNC_decorative_showcase.jpg)
-
-*From top-left to bottom-right — Row 1: Linear Perlage, Circular Watch-Plate Perlage, Straight Côtes de Genève, Circular Côtes de Genève · Row 2: Watchback CD Turning (0°), Horological Snailing (45°), Radial Sunburst (90°), Linear Guilloché Water Waves · Row 3: Radial Solar Guilloché, Barleycorn (Grain d'Orge), Peacock Fan Scales (Seigaiha), Clous de Paris (Hobnail).*
-
----
-
 ## Features / 核心特性
 
 - **6 Independent Per-Object Surface Types / 六大独立单物体加工类型**
